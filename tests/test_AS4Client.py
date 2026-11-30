@@ -1,6 +1,7 @@
 # pyrefly: ignore [missing-import]
 
 import base64
+import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -10,9 +11,12 @@ from unittest.mock import Mock, patch
 
 import pytest
 from pymtom_xop import MtomAttachment, MtomTransport
-from requests import Session
+from requests import Response, Session
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import ReadTimeout
 from zeep import Client, Transport
 from zeep.exceptions import Fault
+from zeep.plugins import HistoryPlugin
 from zeep.wsdl import Document
 
 from pyAS4.AS4Client import AS4Client, AS4Receive, AS4Send, Payload, _norm_cid, _open_io, attachment, get_payload
@@ -465,72 +469,373 @@ class TestHeaderCopy:
         assert clone.conversationid == header.conversationid
 
 
-class TestAS4Receive:
-    @patch("pyAS4.AS4Client.Client")
-    def test_as4receive_can_use_recipient_id_without_header(self, mock_client_class):
-        client = AS4Receive(
-            "http://example.com/wsdl",
-            Mock(spec=MtomTransport),
-            [],
+WSDL_URL = "http://example.com/wsdl"
+
+# Minimal document/literal WSDL with the Domibus WS plugin shape of listPendingMessages
+# (Domibus 5.0 webservicePlugin-body.xsd: repeated, optional messageID in the response).
+_PENDING_WSDL = """<?xml version="1.0" encoding="UTF-8"?>
+<wsdl:definitions xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/"
+    xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"
+    xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+    xmlns:tns="http://eu.domibus.wsplugin/"
+    targetNamespace="http://eu.domibus.wsplugin/">
+  <wsdl:types>
+    <xsd:schema targetNamespace="http://eu.domibus.wsplugin/" elementFormDefault="unqualified">
+      <xsd:element name="listPendingMessagesRequest">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="finalRecipient" type="xsd:string" minOccurs="0"/>
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+      <xsd:element name="listPendingMessagesResponse">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element maxOccurs="unbounded" minOccurs="0" name="messageID" nillable="true" type="xsd:string"/>
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+    </xsd:schema>
+  </wsdl:types>
+  <wsdl:message name="listPendingMessages">
+    <wsdl:part name="listPendingMessagesRequest" element="tns:listPendingMessagesRequest"/>
+  </wsdl:message>
+  <wsdl:message name="listPendingMessagesResponse">
+    <wsdl:part name="listPendingMessagesResponse" element="tns:listPendingMessagesResponse"/>
+  </wsdl:message>
+  <wsdl:portType name="WebServicePluginInterface">
+    <wsdl:operation name="listPendingMessages">
+      <wsdl:input message="tns:listPendingMessages"/>
+      <wsdl:output message="tns:listPendingMessagesResponse"/>
+    </wsdl:operation>
+  </wsdl:portType>
+  <wsdl:binding name="Binding" type="tns:WebServicePluginInterface">
+    <soap:binding style="document" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <wsdl:operation name="listPendingMessages">
+      <soap:operation soapAction=""/>
+      <wsdl:input><soap:body use="literal"/></wsdl:input>
+      <wsdl:output><soap:body use="literal"/></wsdl:output>
+    </wsdl:operation>
+  </wsdl:binding>
+  <wsdl:service name="WebServicePlugin">
+    <wsdl:port name="PORT" binding="tns:Binding">
+      <soap:address location="http://domibus.invalid/services/wsplugin"/>
+    </wsdl:port>
+  </wsdl:service>
+</wsdl:definitions>
+"""
+
+
+def _soap_response(body: str) -> Response:
+    response = Response()
+    response.status_code = 200
+    response.headers["Content-Type"] = "text/xml; charset=utf-8"
+    response._content = (
+        '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" '
+        'xmlns:ns="http://eu.domibus.wsplugin/"><soap:Body>' + body + "</soap:Body></soap:Envelope>"
+    ).encode()
+    return response
+
+
+def _retrieved(message_id: str = "msg-1", value: object = b"<x/>") -> SimpleNamespace:
+    """A retrieveMessage response shaped like zeep's (header is mocked separately)."""
+    return SimpleNamespace(
+        header=SimpleNamespace(ebMSHeaderInfo=SimpleNamespace(UserMessage=message_id)),
+        body=SimpleNamespace(payload=SimpleNamespace(payloadId="cid:p1", contentType="application/xml", value=value)),
+    )
+
+
+def _header_for(user_message: str) -> dict:
+    return {"messageId": user_message, "PayloadInfo": [{"href": "cid:p1", "MimeType": "application/xml"}]}
+
+
+@pytest.fixture
+def zeep_client():
+    """Patch WSDL loading and zeep Client; yields the mock client's ``service``."""
+    with patch("pyAS4.AS4Client.Document") as document, patch("pyAS4.AS4Client.Client") as client_class:
+        client = Mock()
+        client_class.return_value = client
+        client.service.document = document
+        client.service.client_class = client_class
+        yield client.service
+
+
+@pytest.fixture
+def parse_header():
+    with patch("pyAS4.AS4Client.get_dict_header", side_effect=_header_for) as mocked:
+        yield mocked
+
+
+def _receiver(**kwargs) -> AS4Receive:
+    kwargs.setdefault("c4_party_id", "party-4")
+    return AS4Receive(WSDL_URL, **kwargs)
+
+
+class TestAS4ReceiveConstruction:
+    @patch("pyAS4.AS4Client.Document")
+    def test_legacy_call_still_works_without_network(self, document):
+        session = Session()
+        history = HistoryPlugin()
+        receiver = AS4Receive(
+            WSDL_URL,
+            transport=Transport(session=session),
+            plugins=[history],
             c4_party_id="party-4",
         )
+        document.assert_not_called()
+        assert receiver.client is None
+        assert receiver.session is session
+        assert receiver.plugins == [history]
+        assert receiver.c4_party_id == "party-4"
+        # Legacy Transport() has no operation_timeout: the default bound is used instead.
+        assert receiver.operation_timeout == 120
+        with patch.object(session, "close") as close:
+            receiver.close()
+        close.assert_not_called()  # a session passed in is not closed by the receiver
 
-        assert client.header is None
-        assert client.c4_party_id == "party-4"
-        mock_client_class.assert_called_once()
-
-    @patch("pyAS4.AS4Client.Client")
-    def test_as4receive_get_pending(self, mock_client_class):
-        transport = Mock(spec=MtomTransport)
+    @patch("pyAS4.AS4Client.Document")
+    def test_legacy_positional_call_with_header(self, document):
         header = Mock(spec=Header)
         header.c4_party_id = "party-4"
-        mock_zeep_client = Mock(spec=Client)
-        mock_zeep_client.service.listPendingMessages.return_value = [Mock(messageId="msg-1")]
-        mock_client_class.return_value = mock_zeep_client
-        client = AS4Receive("http://example.com/wsdl", transport, [], header)
-        assert len(client._get_pending()) == 1
+        transport = Transport(session=Session(), timeout=10, operation_timeout=30)
+        receiver = AS4Receive(WSDL_URL, transport, [], header)
+        assert receiver.header is header
+        assert receiver.c4_party_id == "party-4"
+        assert (receiver.timeout, receiver.operation_timeout) == (10, 30)
+        document.assert_not_called()
 
-    @patch("pyAS4.AS4Client.get_dict_header")
-    @patch("pyAS4.AS4Client.get_payload")
-    @patch("pyAS4.AS4Client.Client")
-    def test_as4receive_receive_message(self, mock_client_class, mock_get_payload, mock_get_dict_header):
-        transport = Mock(spec=MtomTransport)
+    @patch("pyAS4.AS4Client.Document")
+    def test_new_keyword_call(self, document):
+        session = Session()
+        cache = Mock()
+        receiver = _receiver(session=session, cache=cache, timeout=15, operation_timeout=7)
+        assert receiver.session is session
+        assert receiver._loader is not None
+        assert receiver._loader.session is session
+        assert receiver._loader.cache is cache
+        assert receiver._loader.load_timeout == 15
+        assert receiver._loader.operation_timeout == 7
+        document.assert_not_called()
+
+    def test_explicit_c4_party_id_wins_over_header(self):
         header = Mock(spec=Header)
-        header.c4_party_id = "party-4"
-        mock_zeep_client = Mock(spec=Client)
-        mock_pending_item = Mock()
-        mock_pending_item.messageId = "msg-1"
-        mock_zeep_client.service.listPendingMessages.return_value = [mock_pending_item]
-        mock_retrieved = Mock()
-        mock_retrieved.header.ebMSHeaderInfo.UserMessage = Mock()
-        mock_retrieved.body = Mock()
-        mock_zeep_client.service.retrieveMessage.return_value = mock_retrieved
-        mock_client_class.return_value = mock_zeep_client
-        mock_get_dict_header.return_value = {"key": "value"}
-        mock_get_payload.return_value = [{"payload": "data"}]
-        client = AS4Receive("http://example.com/wsdl", transport, [], header)
-        messages = list(client.receive_message())
-        assert messages[0]["messageId"] == "msg-1"
+        header.c4_party_id = "from-header"
+        assert _receiver(header=header, c4_party_id="explicit").c4_party_id == "explicit"
 
-    # @patch("pyAS4.AS4Client.Client")
-    # def test_as4receive_receive_message_skips_items_without_message_id(self, mock_client_class):
-    #     transport = Mock(spec=MtomTransport)
-    #     header = Mock(spec=Header)
-    #     header.c4_party_id = "party-4"
-    #     mock_zeep_client = Mock(spec=Client)
-    #     mock_zeep_client.service.listPendingMessages.return_value = [object()]
-    #     mock_client_class.return_value = mock_zeep_client
-    #     client = AS4Receive("http://example.com/wsdl", transport, [], header)
-    #     assert list(client.receive_message()) == []
+    def test_requires_recipient(self):
+        with pytest.raises(ValueError, match="c4_party_id"):
+            AS4Receive(WSDL_URL)
 
-    @patch("pyAS4.AS4Client.Client")
-    def test_as4receive_get_pending_soap_fault(self, mock_client_class):
-        transport = Mock(spec=MtomTransport)
-        header = Mock(spec=Header)
-        header.c4_party_id = "party-4"
-        mock_zeep_client = Mock(spec=Client)
-        mock_zeep_client.service.listPendingMessages.side_effect = Fault("Test fault")
-        mock_client_class.return_value = mock_zeep_client
-        client = AS4Receive("http://example.com/wsdl", transport, [], header)
+    def test_rejects_non_zeep_transport(self):
+        with pytest.raises(TypeError):
+            AS4Receive(WSDL_URL, transport=object(), c4_party_id="p")  # type: ignore[arg-type]
+
+    def test_owned_session_closed(self):
+        with _receiver() as receiver:
+            assert receiver._owns_session
+            close = patch.object(receiver.session, "close").start()
+        close.assert_called_once()
+        patch.stopall()
+
+    def test_wsdl_loaded_once_and_failure_not_cached(self, zeep_client):
+        zeep_client.listPendingMessages.return_value = []
+        document = zeep_client.document
+        document.side_effect = [ConnectionError("wsdl down"), Mock(spec=Document)]
+        receiver = _receiver()
+
+        with pytest.raises(ConnectionError):
+            list(receiver.receive_message())
+        assert receiver.client is None
+
+        assert list(receiver.receive_message()) == []
+        assert list(receiver.receive_message()) == []
+        assert document.call_count == 2
+        zeep_client.client_class.assert_called_once()
+
+    def test_accepts_parsed_document(self, zeep_client):
+        zeep_client.listPendingMessages.return_value = []
+        parsed = Mock(spec=Document)
+        receiver = AS4Receive(parsed, c4_party_id="p")
+        list(receiver.receive_message())
+        zeep_client.document.assert_not_called()
+        assert zeep_client.client_class.call_args.kwargs["wsdl"] is parsed
+
+
+class TestAS4ReceivePending:
+    @pytest.mark.parametrize("response", [None, []])
+    def test_empty_pending(self, zeep_client, response):
+        zeep_client.listPendingMessages.return_value = response
+        receiver = _receiver()
+        assert receiver._get_pending() == []
+        assert list(receiver.receive_message()) == []
+        zeep_client.retrieveMessage.assert_not_called()
+        zeep_client.listPendingMessages.assert_called_with(finalRecipient="party-4")
+
+    def test_single_and_object_items(self, zeep_client):
+        zeep_client.listPendingMessages.return_value = "msg-1"
+        assert _receiver()._get_pending() == ["msg-1"]
+        zeep_client.listPendingMessages.return_value = [SimpleNamespace(messageId="m2"), "m3", None, " "]
+        assert _receiver()._get_pending() == ["m2", "m3"]
+
+    def test_list_fault_is_raised(self, zeep_client):
+        zeep_client.listPendingMessages.side_effect = Fault("boom")
         with pytest.raises(Fault):
-            client._get_pending()
+            list(_receiver().receive_message())
+
+    def test_list_timeout_is_raised(self, zeep_client):
+        zeep_client.listPendingMessages.side_effect = ReadTimeout("slow")
+        with pytest.raises(ReadTimeout):
+            list(_receiver().receive_message())
+
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            ("<ns:listPendingMessagesResponse/>", []),
+            ("<ns:listPendingMessagesResponse><messageID>a</messageID></ns:listPendingMessagesResponse>", ["a"]),
+            (
+                "<ns:listPendingMessagesResponse><messageID>a</messageID><messageID>b</messageID>"
+                "</ns:listPendingMessagesResponse>",
+                ["a", "b"],
+            ),
+        ],
+    )
+    def test_real_zeep_response_and_operation_timeout(self, tmp_path, body, expected):
+        wsdl = tmp_path / "plugin.wsdl"
+        wsdl.write_text(_PENDING_WSDL)
+        session = Session()
+        receiver = AS4Receive(str(wsdl), session=session, c4_party_id="party-4", operation_timeout=7)
+        with patch.object(session, "post", return_value=_soap_response(body)) as post:
+            assert receiver._get_pending() == expected
+        assert post.call_args.kwargs["timeout"] == 7
+        assert b"<finalRecipient>party-4</finalRecipient>" in post.call_args.kwargs["data"]
+
+    def test_real_zeep_timeout_propagates(self, tmp_path):
+        wsdl = tmp_path / "plugin.wsdl"
+        wsdl.write_text(_PENDING_WSDL)
+        session = Session()
+        receiver = AS4Receive(str(wsdl), session=session, c4_party_id="party-4", operation_timeout=1)
+        with patch.object(session, "post", side_effect=ReadTimeout("read timed out")):
+            with pytest.raises(ReadTimeout):
+                list(receiver.receive_message())
+
+
+class TestAS4ReceiveMessages:
+    def test_receive_message(self, zeep_client, parse_header):
+        zeep_client.listPendingMessages.return_value = ["msg-1"]
+        zeep_client.retrieveMessage.return_value = _retrieved("msg-1")
+        messages = list(_receiver().receive_message())
+        assert messages == [
+            {
+                "messageId": "msg-1",
+                "header": _header_for("msg-1"),
+                "payload": [{"href": "cid:p1", "MimeType": "application/xml", "content": "<x/>"}],
+                "error": None,
+            }
+        ]
+        zeep_client.retrieveMessage.assert_called_once_with(messageID="msg-1")
+
+    def test_binary_payload_is_kept_as_bytes(self, zeep_client, parse_header):
+        data = b"%PDF-1.7\n\xff\xfe\x00\x81binary"
+        zeep_client.listPendingMessages.return_value = ["msg-1"]
+        zeep_client.retrieveMessage.return_value = _retrieved("msg-1", value=data)
+        (message,) = _receiver().receive_message()
+        assert message["error"] is None
+        assert message["payload"][0]["content"] == data
+
+    def test_charset_from_part_info_is_used(self):
+        header = {"PayloadInfo": [{"href": "cid:p1", "CharacterSet": "windows-1251"}]}
+        body = SimpleNamespace(payload=SimpleNamespace(payloadId="cid:p1", value="Привіт".encode("cp1251")))
+        assert get_payload(header, body)[0]["content"] == "Привіт"
+        header["PayloadInfo"][0]["CharacterSet"] = "no-such-charset"
+        assert get_payload(header, body)[0]["content"] == "Привіт".encode("cp1251")
+
+    def test_header_parse_error_after_retrieve_is_yielded_and_batch_continues(self, zeep_client):
+        zeep_client.listPendingMessages.return_value = ["bad", "good"]
+        bad, good = _retrieved("bad"), _retrieved("good")
+        zeep_client.retrieveMessage.side_effect = [bad, good]
+
+        def header(user_message):
+            if user_message == "bad":
+                raise AttributeError("no PartyInfo")
+            return _header_for(user_message)
+
+        with patch("pyAS4.AS4Client.get_dict_header", side_effect=header):
+            first, second = _receiver().receive_message()
+
+        assert first["messageId"] == "bad"
+        assert first["error"] is not None and "no PartyInfo" in first["error"]
+        assert first["raw"] is bad
+        assert first["header"] == {}
+        assert first["payload"] == [{"href": "cid:p1", "contentType": "application/xml", "content": b"<x/>"}]
+        assert second["messageId"] == "good"
+        assert second["error"] is None
+        assert "raw" not in second
+
+    def test_payload_parse_error_keeps_header_and_raw_payloads(self, zeep_client, parse_header):
+        zeep_client.listPendingMessages.return_value = ["msg-1"]
+        retrieved = _retrieved("msg-1")
+        zeep_client.retrieveMessage.return_value = retrieved
+        with patch("pyAS4.AS4Client.get_payload", side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")):
+            (message,) = _receiver().receive_message()
+        assert message["error"] is not None and message["error"].startswith("Cannot parse payload")
+        assert message["header"] == _header_for("msg-1")
+        assert message["payload"][0]["content"] == b"<x/>"
+        assert message["raw"] is retrieved
+
+    def test_fault_on_retrieve_skips_message_and_continues(self, zeep_client, parse_header):
+        zeep_client.listPendingMessages.return_value = ["broken", "ok"]
+        zeep_client.retrieveMessage.side_effect = [Fault("no such message"), _retrieved("ok")]
+        receiver = _receiver()
+        messages = list(receiver.receive_message())
+        assert [m["messageId"] for m in messages] == ["ok"]
+        assert receiver.retrieve_failures == {"broken": 1}
+
+    def test_repeated_retrieve_failure_logs_traceback_once(self, zeep_client, parse_header, caplog):
+        zeep_client.listPendingMessages.return_value = ["broken"]
+        zeep_client.retrieveMessage.side_effect = Fault("no such message")
+        receiver = _receiver()
+        with caplog.at_level(logging.ERROR, logger="pyAS4.AS4Client"):
+            for _ in range(3):
+                assert list(receiver.receive_message()) == []
+        records = [r for r in caplog.records if "retrieveMessage broken" in r.getMessage()]
+        assert len(records) == 3
+        assert records[0].exc_info is not None
+        assert all(r.exc_info is None for r in records[1:])
+        assert "3 times in a row" in records[2].getMessage()
+        assert receiver.retrieve_failures == {"broken": 3}
+
+        # Recovered: the counter is cleared.
+        zeep_client.retrieveMessage.side_effect = None
+        zeep_client.retrieveMessage.return_value = _retrieved("broken")
+        assert len(list(receiver.receive_message())) == 1
+        assert receiver.retrieve_failures == {}
+
+    def test_failure_counter_forgotten_when_no_longer_pending(self, zeep_client):
+        zeep_client.listPendingMessages.return_value = ["broken"]
+        zeep_client.retrieveMessage.side_effect = Fault("x")
+        receiver = _receiver()
+        list(receiver.receive_message())
+        zeep_client.listPendingMessages.return_value = []
+        list(receiver.receive_message())
+        assert receiver.retrieve_failures == {}
+
+    @pytest.mark.parametrize("error", [ReadTimeout("read timed out"), RequestsConnectionError("refused")])
+    def test_transport_error_on_retrieve_stops_batch(self, zeep_client, parse_header, error):
+        zeep_client.listPendingMessages.return_value = ["slow", "next"]
+        zeep_client.retrieveMessage.side_effect = [error, _retrieved("next")]
+        receiver = _receiver()
+        assert list(receiver.receive_message()) == []
+        zeep_client.retrieveMessage.assert_called_once_with(messageID="slow")
+        assert receiver.retrieve_failures == {"slow": 1}
+
+    def test_retrieve_message_by_id(self, zeep_client, parse_header):
+        zeep_client.retrieveMessage.return_value = _retrieved("msg-9")
+        message = _receiver().retrieve_message("msg-9")
+        assert message["messageId"] == "msg-9"
+        assert message["error"] is None
+
+    def test_generator_is_advanced_lazily(self, zeep_client, parse_header):
+        """Each next() retrieves exactly one message (the receiver relies on this)."""
+        zeep_client.listPendingMessages.return_value = ["a", "b"]
+        zeep_client.retrieveMessage.side_effect = [_retrieved("a"), _retrieved("b")]
+        messages = _receiver().receive_message()
+        assert next(messages)["messageId"] == "a"
+        assert zeep_client.retrieveMessage.call_count == 1
+        assert next(messages)["messageId"] == "b"
+        assert next(messages, None) is None

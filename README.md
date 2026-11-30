@@ -48,8 +48,9 @@ pyAS4 надає удосконалений клієнт для роботи з 
 - `wsdl` — URL або локальний шлях до WSDL AS4/Domibus-сервісу. `AS4Send` також приймає вже розібраний
   `zeep.wsdl.Document`.
 
-- `transport` — транспорт Zeep. Для `AS4Receive` це основний транспорт. Для `AS4Send` параметр необов'язковий і
-  залишений для сумісності (див. нижче).
+- `transport` — транспорт Zeep. Для обох клієнтів параметр необов'язковий і залишений для сумісності: з нього
+  беруться `session`, `cache` і таймаути. Новий спосіб — keyword-параметри `session`, `cache`, `timeout`,
+  `operation_timeout`.
 
 - `plugins` — список плагінів Zeep, наприклад `[HistoryPlugin()]`. Якщо плагіни не потрібні, можна передати
   порожній список `[]` або нічого не передавати.
@@ -208,69 +209,156 @@ def send_message(self, payloads: Sequence[Payload], header: Header | None = None
 
 ```python
 AS4Receive(
-    wsdl: str,
-transport: Transport,
-plugins: list[HistoryPlugin],
-header: Header | None = None,
-*,
-c4_party_id: str | None = None,
+    wsdl: str | zeep.wsdl.Document,
+    transport: zeep.Transport | None = None,   # застарілий спосіб, див. нижче
+    plugins: Sequence[Plugin] | None = None,
+    header: Header | None = None,
+    *,
+    c4_party_id: str | None = None,
+    session: requests.Session | None = None,
+    cache: zeep.cache.Base | None = None,      # кеш для завантаження WSDL
+    timeout: int = 300,                        # таймаут завантаження WSDL
+    operation_timeout: int | None = 120,       # таймаут кожного SOAP-виклику
 )
 ```
 
-Рекомендований спосіб — передати лише `c4_party_id`. Це значення використовується як `finalRecipient` в операції
-`listPendingMessages`. Тип ідентифікатора
-`c4_party_id_type` для цього SOAP-виклику не потрібен.
+`c4_party_id` використовується як `finalRecipient` в операції `listPendingMessages`; тип ідентифікатора
+(`c4_party_id_type`) для цього виклику не потрібен. Якщо передано лише `header`, recipient береться з
+`header.c4_party_id`; якщо передано обидва, явний `c4_party_id` має пріоритет. Якщо не передано жодного,
+конструктор піднімає `ValueError`.
+
+Конструктор **не ходить у мережу**. WSDL завантажується ліниво під час першого виклику, один раз (під
+`threading.Lock`). Невдале завантаження не кешується: помилка виходить із першого `next()` генератора, а наступне
+опитування пробує знову.
+
+Кожен SOAP-виклик обмежений `operation_timeout` (за замовчуванням 120 с). `None` вимикає таймаут — тоді виклик і
+потік, у якому він виконується, можуть висіти вічно.
 
 ```python
+from requests import Session
+from zeep.plugins import HistoryPlugin
+
 from pyAS4.AS4Client import AS4Receive
 
+session = Session()
+session.auth = ("domibus-user", "domibus-password")
+
 receiver = AS4Receive(
-    wsdl="https://domibus.example.eu/services/backend?wsdl",
-    transport=transport,
-    plugins=plugins,
+    "https://domibus.example.eu/services/wsplugin?wsdl",
+    session=session,
+    plugins=[HistoryPlugin()],
     c4_party_id="final-recipient",
+    operation_timeout=60,
 )
 
 for message in receiver.receive_message():
-    print(message["messageId"])
-    print(message["header"])
+    if message["error"]:
+        # Повідомлення вже забране з Domibus: не відкидати, а відповісти помилкою.
+        print(message["messageId"], message["error"])
+        continue
+    print(message["header"]["CollaborationInfo"]["conversationId"])
     for payload in message["payload"]:
-        print(payload.get("MimeType"))
-        print(payload["content"])
+        print(payload.get("MimeType"), payload["content"])
 ```
 
-Якщо повний `Header` уже існує, його також можна використати. У цьому випадку recipient береться з `header.c4_party_id`:
+#### Сумісний (старий) спосіб
+
+Старий виклик працює без змін:
 
 ```python
 receiver = AS4Receive(
-    wsdl="https://domibus.example.eu/services/backend?wsdl",
-    transport=transport,
-    plugins=plugins,
-    header=header,
+    DOMIBUS_WSDL,
+    transport=Transport(session=session),
+    plugins=[HistoryPlugin()],
+    c4_party_id=DOMIBUS_CLIENT_ID,
 )
 ```
 
-Якщо одночасно передані `header` і `c4_party_id`, явний `c4_party_id` має пріоритет. Якщо не передано жодного з них,
-конструктор піднімає `ValueError`.
+З `transport` беруться `session`, `cache`, `timeout` і `operation_timeout`. Якщо в транспорті `operation_timeout`
+не задано (як у `Transport(session=session)`), використовується значення keyword-параметра `operation_timeout`
+(120 с), а не нескінченне очікування.
 
-`receive_message()` є генератором. Він викликає `listPendingMessages`, а потім
-`retrieveMessage` для кожного знайденого message ID. Кожне повідомлення має контракт:
+#### Контракт `receive_message()`
 
-    {
-        "messageId": str,
-        "header": dict,
-        "payload": list[dict[str, str]],
-    }
+`receive_message()` — синхронний генератор. Перший `next()` викликає `listPendingMessages`, далі **кожен `next()`
+робить рівно один `retrieveMessage`** і повертає одне повідомлення. Тому генератор можна просувати з потоку
+(`await asyncio.to_thread(next, messages, END)`) по одному, як це робить EvidenceRequestReceiver.
 
-Кожен елемент `payload` містить копію метаданих відповідної частини з
-`header["PayloadInfo"]` та поле `content` — вміст, декодований як UTF-8.
-`MimeType` та інші властивості `PartInfo` (наприклад, `CharacterSet` або `FileName`)
-зберігаються і в заголовку, і в отриманому payload, якщо вони були передані у повідомленні.
+```python
+class MessageData(TypedDict):
+    messageId: str
+    header: dict[str, Any]
+    payload: list[dict[str, Any]]
+    error: str | None
+    raw: NotRequired[Any]       # лише коли error не None
+```
 
-Частини зіставляються за `href` і `payloadId`, з видаленням зовнішніх подвійних лапок у `href`.
-Результат має порядок `PayloadInfo`, незалежно від порядку вкладень у тілі.
-Підтримуються одиничний payload і список payload; частини без відповідного вкладення
-або з порожнім вмістом пропускаються. Вхідні структури заголовка й тіла не змінюються.
+- `header` — результат `get_dict_header()` (`messageId`, `timestamp`, `Party`, `CollaborationInfo`,
+  `MessageProperties`, `PayloadInfo`).
+- Кожен елемент `payload` містить копію метаданих частини з `header["PayloadInfo"]` (`href`, `MimeType`,
+  `CharacterSet`, `FileName`, ...) та `content`. `content` — це `str`, якщо байти декодуються кодуванням з
+  `CharacterSet` частини (UTF-8 за замовчуванням), інакше сирі `bytes` (бінарні вкладення, наприклад PDF).
+  Частини зіставляються за `href` і `payloadId` (зовнішні лапки в `href` прибираються), порядок — як у
+  `PayloadInfo`; частини без вкладення або з порожнім вмістом пропускаються.
+- `error` — `None`, якщо повідомлення розібране повністю. Інакше — опис помилки розбору (`Cannot parse header:
+  ...` або `Cannot parse payload: ...`). Тоді `header` містить те, що вдалося прочитати (або `{}`), `payload` —
+  сирі вкладення з тіла відповіді (`href`, `contentType`, `content` як `bytes`), а `raw` — незмінену відповідь
+  `retrieveMessage`. Генератор після цього продовжує обробку решти пачки.
+
+Обробка помилок:
+
+| Ситуація | Поведінка |
+|---|---|
+| Немає повідомлень (`listPendingMessages` повертає `[]` або `None`) | генератор нічого не віддає |
+| Fault / таймаут / помилка WSDL на `listPendingMessages` | виняток із першого `next()`; нічого ще не забрано |
+| Помилка розбору після `retrieveMessage` | повідомлення віддається з `error`, пачка продовжується |
+| Fault на `retrieveMessage` | id пропускається (лишається pending у Domibus), пачка продовжується |
+| Таймаут / мережева помилка на `retrieveMessage` | пачка завершується; решта — на наступному опитуванні |
+
+Повторні збої `retrieveMessage` для одного id логуються з трейсбеком лише першого разу, далі — одним рядком
+`failed again (N times in a row, ...)`. Поточні лічильники доступні через `receiver.retrieve_failures`
+(`{messageId: count}`); лічильник скидається після успіху або коли id зникає з pending.
+
+Оскільки після мережевої помилки пачка завершується, один `next()` чекає не більше ніж на один `listPendingMessages`
+і один `retrieveMessage`, кожен обмежений `operation_timeout` (плюс одноразове завантаження WSDL, обмежене
+`timeout`). Зважайте, що в `requests` таймаут діє на з'єднання та кожне читання з сокета, а не на всю відповідь.
+
+Для отримання одного повідомлення за відомим id є `receiver.retrieve_message(message_id) -> MessageData`
+(SOAP-помилки піднімаються, помилки розбору — у `error`).
+
+Асинхронної обгортки (`areceive_message`) свідомо немає: якщо скасувати `await` посеред `retrieveMessage`,
+забране повідомлення загубиться. Просувайте генератор через `asyncio.to_thread(next, ...)` і захищайте виклик
+`asyncio.shield`, як у EvidenceRequestReceiver.
+
+#### Підтвердження отримання (markAsDownloaded)
+
+У Domibus WS plugin (перевірено за `WebServicePlugin.wsdl` і `webservicePlugin-body.xsd` Domibus 5.0) є лише
+операції `submitMessage`, `getStatus`, `listPendingMessages`, `getMessageErrors` і `retrieveMessage`.
+`retrieveMessageRequest` містить тільки `messageID`: параметра `markAsDownloaded` і операції
+`markMessageAsDownloaded` немає. `retrieveMessage` одразу позначає повідомлення як завантажене, тож окремо
+підтвердити його після обробки неможливо: доставка з боку Domibus — at-most-once. Бібліотека гарантує лише те, що
+кожне забране повідомлення буде віддане споживачу (за потреби з `error`), а не загублене мовчки.
+
+#### Перехід EvidenceRequestReceiver на 0.3.0
+
+Без змін у коді receiver працює так само, з такими відмінностями:
+
+- `zeep_init()` більше не падає при недоступному WSDL: помилка з'явиться в першому опитуванні й буде оброблена
+  backoff-ом у `poll_loop`.
+- SOAP-виклики тепер обмежені 120 с замість нескінченного очікування.
+- Повідомлення з помилкою розбору тепер приходять у `_handle_message` (раніше губились). `Retrieve(...)` на
+  неповному `header` впаде, а виняток залогує `_handle_message`.
+
+Рекомендовані зміни:
+
+1. Таймаути: `AS4Receive(DOMIBUS_WSDL, session=session, plugins=[HistoryPlugin()], c4_party_id=DOMIBUS_CLIENT_ID,
+   operation_timeout=SHUTDOWN_TIMEOUT_SEC)` — тоді зупинка за SIGTERM не чекатиме поточний `retrieve` довше
+   за цей таймаут.
+2. Ознака помилки: на початку `_handle_message` перевіряти `message["error"]`; якщо вона є — логувати
+   `messageId`, зберегти `message["raw"]`/`message["payload"]` для розбору й, якщо в `header` є `conversationId`,
+   відповісти EDM-помилкою замість звичайної обробки.
+3. Бінарні вкладення: `payload["content"]` може бути `bytes` — перевіряти тип перед розбором XML.
+4. Підтвердження: Domibus 5.0 його не підтримує (див. вище), змін не потрібно.
 
 #### Приклад реального отриманого повідомлення
 
@@ -360,9 +448,6 @@ messages = [
 `message["payload"][0]["content"]`; MIME-тип доступний у `message["payload"][0]["MimeType"]` і також залишається
 в `message["header"]["PayloadInfo"]` за тим самим `href`.
 
-SOAP Fault під час отримання списку pending messages передається користувачу. Помилки завантаження окремих повідомлень
-логуються, після чого генератор переходить до наступного повідомлення.
-
 ### Робота з заголовками AS4
 
 ```python
@@ -426,7 +511,21 @@ EUPL v1.2
 
 ## Поточна версія
 
-0.1.24
+0.3.0
+
+### Зміни у 0.3.0
+
+- `AS4Receive`: конструктор не ходить у мережу, WSDL завантажується ліниво й один раз; невдале завантаження
+  не кешується.
+- `AS4Receive` приймає keyword-параметри `session`, `cache`, `timeout`, `operation_timeout` (за замовчуванням
+  120 с, також для старого `transport` без таймауту). `wsdl` може бути розібраним `zeep.wsdl.Document`.
+- `MessageData` отримав поле `error` (і `raw` для невдало розібраних повідомлень): повідомлення, забране з
+  Domibus, більше не губиться через помилку розбору, а пачка не переривається.
+- `payload["content"]` декодується кодуванням з `CharacterSet`; бінарний вміст повертається як `bytes`.
+- Порожня відповідь `listPendingMessages` (`None`) більше не кидає `TypeError`.
+- Мережева помилка на `retrieveMessage` завершує пачку; повторні збої одного id логуються без трейсбека,
+  лічильник — `retrieve_failures`. Додано `retrieve_message(message_id)`.
+- Задокументовано відсутність `markAsDownloaded` у Domibus WS plugin і перехід для EvidenceRequestReceiver.
 
 ### Зміни у 0.1.24
 

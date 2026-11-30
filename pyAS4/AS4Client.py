@@ -9,10 +9,11 @@ from typing import Any, NotRequired, Self, TypedDict
 
 from pymtom_xop import MtomAttachment, MtomTransport
 from requests import Session
+from requests.exceptions import RequestException
 from zeep import Client, Settings, Transport
 from zeep.cache import Base as CacheBase
-from zeep.exceptions import Fault
-from zeep.plugins import HistoryPlugin, Plugin
+from zeep.exceptions import Fault, TransportError
+from zeep.plugins import Plugin
 from zeep.wsdl import Document
 
 from pyAS4.header import Header, get_dict_header
@@ -24,9 +25,25 @@ _DocumentType = Document
 
 
 class MessageData(TypedDict):
+    """One message yielded by :meth:`AS4Receive.receive_message`.
+
+    ``payload`` items are copies of the matching ``header["PayloadInfo"]`` part (``href``,
+    ``MimeType``, ``CharacterSet``, ...) plus ``content``: ``str`` when the bytes decode
+    with the part's ``CharacterSet`` (UTF-8 by default), otherwise the raw ``bytes``.
+
+    ``error`` is ``None`` for a message that was parsed completely. Otherwise it describes
+    what failed; ``header`` and ``payload`` then hold whatever could be read (``payload``
+    falls back to the raw body attachments: ``href``, ``contentType``, ``content`` as
+    ``bytes``) and ``raw`` holds the untouched ``retrieveMessage`` response. The message
+    has already been taken from Domibus, so the caller must handle it (e.g. reply with an
+    error) instead of dropping it.
+    """
+
     messageId: str
     header: dict[str, Any]
-    payload: list[dict[str, str]]
+    payload: list[dict[str, Any]]
+    error: str | None
+    raw: NotRequired[Any]
 
 
 class Payload(TypedDict):
@@ -88,9 +105,23 @@ def attachment(files: Sequence[Payload], attachments: list[MtomAttachment] | Non
     return attachments
 
 
-def get_payload(user_message: dict[str, Any], body: Any) -> list[dict[str, str]]:
+def _decode_content(value: Any, charset: str | None = None) -> str | bytes | None:
+    """Decode payload bytes as text when possible, otherwise return them unchanged."""
+    if value is None or isinstance(value, str):
+        return value
+    data = bytes(value)
+    try:
+        return data.decode(charset or "utf-8")
+    except (UnicodeDecodeError, LookupError):
+        return data
+
+
+def get_payload(user_message: dict[str, Any], body: Any) -> list[dict[str, Any]]:
     """
     Перетворює частини повідомлення та payload на список словників для зручності обробки.
+
+    ``content`` — текст, якщо байти декодуються кодуванням ``CharacterSet`` частини
+    (UTF-8 за замовчуванням), інакше сирі ``bytes`` (бінарні вкладення).
     :param user_message:
     :param body:
     :return:
@@ -111,7 +142,7 @@ def get_payload(user_message: dict[str, Any], body: Any) -> list[dict[str, str]]
 
         for payload in payloads:
             if payload.payloadId == m["href"]:
-                m.update({"content": payload.value.decode()})
+                m.update({"content": _decode_content(payload.value, m.get("CharacterSet"))})
         if not m.get("content"):
             _logger.error("Part %s has no content, skipping", part.get("href", ""))
             continue
@@ -144,6 +175,64 @@ class AS4Client:
 
         self.settings = Settings(strict=False, xml_huge_tree=True)
         self.client: Client | None = None
+
+        self._wsdl_lock = threading.Lock()
+        self._document: Document | None = wsdl if isinstance(wsdl, _DocumentType) else None
+        self._owns_session = False
+        self._loader: Transport | None = None
+
+    def _init_session(
+        self,
+        session: Session | None,
+        cache: CacheBase | None,
+        timeout: int,
+        operation_timeout: int | None,
+    ) -> None:
+        """Set up the shared HTTP session and the transport used to load the WSDL."""
+        self._owns_session = session is None
+        self.session: Session = session if session is not None else Session()
+        self.cache = cache
+        self.timeout = timeout
+        self.operation_timeout = operation_timeout
+
+        # Creating a zeep Transport mounts the file:// adapter and sets User-Agent on the
+        # session. Do it once here, so later per-call transports only overwrite existing
+        # keys and never resize the session's dicts while another thread uses them.
+        # No network access happens here.
+        self._loader = Transport(
+            cache=self.cache,
+            timeout=self.timeout,
+            operation_timeout=self.operation_timeout,
+            session=self.session,
+        )
+
+    def _get_document(self) -> Document:
+        """Return the parsed WSDL, parsing it once. A failed load is not cached."""
+        document = self._document
+        if document is not None:
+            return document
+        with self._wsdl_lock:
+            if self._document is None:
+                _logger.debug("Loading WSDL %s", self.wsdl)
+                # zeep annotates `transport` as type[Transport], but it takes an instance.
+                self._document = Document(self.wsdl, self._loader, settings=self.settings)  # type: ignore[arg-type]
+            return self._document
+
+    def close(self) -> None:
+        """Close the HTTP session if this instance created it."""
+        if self._owns_session:
+            self.session.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
 
 class MtomTransportProtocol(Transport):
@@ -211,36 +300,7 @@ class AS4Send(AS4Client):
             operation_timeout = getattr(transport, "operation_timeout", None)
             self._extra_headers = dict(getattr(transport, "headers", None) or {})
 
-        self._owns_session = session is None
-        self.session: Session = session if session is not None else Session()
-        self.cache = cache
-        self.timeout = timeout
-        self.operation_timeout = operation_timeout
-
-        # Creating a zeep Transport mounts the file:// adapter and sets User-Agent on the
-        # session. Do it once here, so later per-call transports only overwrite existing
-        # keys and never resize the session's dicts while another thread uses them.
-        self._loader = Transport(
-            cache=self.cache,
-            timeout=self.timeout,
-            operation_timeout=self.operation_timeout,
-            session=self.session,
-        )
-
-        self._wsdl_lock = threading.Lock()
-        self._document: Document | None = wsdl if isinstance(wsdl, _DocumentType) else None
-
-    def _get_document(self) -> Document:
-        """Return the parsed WSDL, parsing it once. A failed load is not cached."""
-        document = self._document
-        if document is not None:
-            return document
-        with self._wsdl_lock:
-            if self._document is None:
-                _logger.debug("Loading WSDL %s", self.wsdl)
-                # zeep annotates `transport` as type[Transport], but it takes an instance.
-                self._document = Document(self.wsdl, self._loader, settings=self.settings)  # type: ignore[arg-type]
-            return self._document
+        self._init_session(session, cache, timeout, operation_timeout)
 
     def _new_transport(self, files: list[MtomAttachment]) -> MtomTransport:
         transport = MtomTransport(
@@ -311,88 +371,269 @@ class AS4Send(AS4Client):
         _logger.info("Message sent successfully: %s", response)
         return response
 
-    def close(self) -> None:
-        """Close the HTTP session if this instance created it."""
-        if self._owns_session:
-            self.session.close()
 
-    def __enter__(self) -> Self:
-        return self
+def _raw_payloads(body: Any) -> list[dict[str, Any]]:
+    """Best-effort list of the attachments in a ``retrieveMessage`` body. Never raises."""
+    try:
+        payloads = getattr(body, "payload", None)
+        if payloads is None:
+            return []
+        if not isinstance(payloads, list):
+            payloads = [payloads]
+        return [
+            {
+                "href": getattr(item, "payloadId", None),
+                "contentType": getattr(item, "contentType", None),
+                "content": getattr(item, "value", None),
+            }
+            for item in payloads
+        ]
+    except Exception:
+        _logger.exception("Cannot read raw payloads")
+        return []
 
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        self.close()
+
+def _describe(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+# Errors that mean "Domibus is not reachable / not answering in time" rather than
+# "this one message is broken". After one of these the batch stops, so a single
+# ``next()`` never waits for more than one hanging call after the list request.
+_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (RequestException, TransportError)
 
 
 class AS4Receive(AS4Client):
+    """
+    AS4 receiver for the Domibus WS plugin (``listPendingMessages`` + ``retrieveMessage``).
+
+    The constructor does no network I/O: the WSDL is loaded on first use, once, and a
+    failed load is retried on the next call. Every SOAP call is bounded by
+    ``operation_timeout``.
+
+    Recommended::
+
+        receiver = AS4Receive(WSDL_URL, session=session, c4_party_id="party-4", operation_timeout=60)
+        for message in receiver.receive_message():
+            if message["error"]:
+                ...  # already taken from Domibus: reply with an error, do not drop it
+            ...
+
+    The older form ``AS4Receive(wsdl, transport=Transport(session=...), plugins=[...],
+    c4_party_id=...)`` still works; ``session``, ``cache`` and timeouts are taken from
+    ``transport``. If that transport has no ``operation_timeout``, the
+    ``operation_timeout`` keyword (default 120 s) is used instead of waiting forever.
+
+    Domibus WS plugin (checked against Domibus 5.0 ``WebServicePlugin.wsdl``) has no
+    ``markAsDownloaded`` parameter and no ``markMessageAsDownloaded`` operation:
+    ``retrieveMessage`` marks the message as downloaded. Delivery is therefore
+    at-most-once on the Domibus side; this class makes sure every retrieved message is
+    yielded (possibly with ``error`` set) and never lost silently.
+    """
+
     def __init__(
         self,
-        wsdl: str,
-        transport: Transport,
-        plugins: list[HistoryPlugin],
+        wsdl: str | Document,
+        transport: Transport | None = None,
+        plugins: Sequence[Plugin] | None = None,
         header: Header | None = None,
         *,
         c4_party_id: str | None = None,
+        session: Session | None = None,
+        cache: CacheBase | None = None,
+        timeout: int = 300,
+        operation_timeout: int | None = 120,
     ):
-        """Initialize a receiver from either a full header or a recipient ID."""
+        """
+        :param wsdl: WSDL URL, path, or an already parsed :class:`zeep.wsdl.Document`.
+        :param transport: (Legacy) zeep ``Transport`` used as a source of ``session``,
+            ``cache`` and timeouts; its values take precedence over the
+            keyword arguments (a missing ``operation_timeout`` falls back to the keyword).
+        :param plugins: zeep plugins, e.g. ``[HistoryPlugin()]``.
+        :param header: Full header; only ``header.c4_party_id`` is used.
+        :param c4_party_id: ``finalRecipient`` for ``listPendingMessages``; wins over ``header``.
+        :param session: Shared ``requests.Session``. If omitted (and no ``transport``), the
+            instance creates one and closes it in :meth:`close`.
+        :param cache: zeep cache used when loading the WSDL.
+        :param timeout: Timeout for loading the WSDL.
+        :param operation_timeout: Timeout (seconds) for each SOAP call. ``None`` disables it,
+            which lets a call (and the thread running it) hang forever.
+        :raises ValueError: If neither ``header`` nor ``c4_party_id`` is given.
+        :raises TypeError: If ``transport`` is not a zeep ``Transport``.
+        """
+        if transport is not None and not isinstance(transport, Transport):
+            raise TypeError("Transport must be an instance of zeep.Transport")
+
         super().__init__(wsdl, transport, plugins, header)
 
         resolved_c4_party_id = c4_party_id or getattr(header, "c4_party_id", None)
         if not resolved_c4_party_id:
             raise ValueError("Either header or c4_party_id must be provided")
-        self.c4_party_id = resolved_c4_party_id
+        self.c4_party_id: str = resolved_c4_party_id
 
-        self.client = Client(
-            wsdl=self.wsdl,
-            transport=self.transport,
-            settings=self.settings,
-            plugins=self.plugins,
-        )
+        if transport is not None:
+            session = getattr(transport, "session", None)
+            cache = getattr(transport, "cache", None)
+            timeout = getattr(transport, "load_timeout", timeout)
+            legacy_operation_timeout = getattr(transport, "operation_timeout", None)
+            if legacy_operation_timeout is not None:
+                operation_timeout = legacy_operation_timeout
 
-    def _get_pending(self) -> list[Any]:
-        try:
+        self._init_session(session, cache, timeout, operation_timeout)
+
+        self._client_lock = threading.Lock()
+        # message ID -> consecutive retrieveMessage failures (cleared on success or when
+        # the ID is no longer pending).
+        self._retrieve_failures: dict[str, int] = {}
+
+    # -- infrastructure ---------------------------------------------------------
+
+    def _get_client(self) -> Client:
+        """Return the zeep client, creating it (and loading the WSDL) on first use."""
+        client = self.client
+        if client is not None:
+            return client
+        with self._client_lock:
             if self.client is None:
-                raise RuntimeError("Client not initialized")
-            response = self.client.service.listPendingMessages(finalRecipient=self.c4_party_id)
-            _logger.debug("Received %d pending messages", len(response))
-            return response
+                self.client = Client(
+                    wsdl=self._get_document(),
+                    transport=self._loader,
+                    settings=self.settings,
+                    plugins=self.plugins,
+                )
+            return self.client
+
+    @property
+    def retrieve_failures(self) -> dict[str, int]:
+        """Message IDs whose ``retrieveMessage`` keeps failing, with the failure count."""
+        return dict(self._retrieve_failures)
+
+    # -- SOAP operations --------------------------------------------------------
+
+    def _get_pending(self) -> list[str]:
+        """Return the IDs of pending messages for ``c4_party_id`` (``[]`` when none).
+
+        :raises Fault: SOAP Fault from Domibus.
+        :raises Exception: Transport errors (including timeouts) and WSDL load errors.
+        """
+        try:
+            response = self._get_client().service.listPendingMessages(finalRecipient=self.c4_party_id)
         except Fault as fault:
-            _logger.exception("Fault code: %s, Fault string: %s", fault.code, fault.detail)
+            _logger.error("listPendingMessages fault: code=%s, string=%s", fault.code, fault.message)
             raise
-        except Exception:
-            _logger.exception("Error receiving message")
+        except Exception as exc:
+            _logger.error("listPendingMessages failed: %s", _describe(exc))
             raise
 
-    def receive_message(self) -> Generator[MessageData, None, None]:
+        # zeep unwraps listPendingMessagesResponse to its only child, the repeated
+        # messageID: a list, [] when there is nothing, or None for an empty body.
+        if response is None:
+            items: list[Any] = []
+        elif isinstance(response, list):
+            items = response
+        else:
+            items = [response]
 
-        for item in self._get_pending():
-            message_id = getattr(item, "messageId", None) or str(item)
-            if not message_id:
-                _logger.warning("Message ID not found in pending item")
+        ids: list[str] = []
+        for item in items:
+            message_id = getattr(item, "messageId", None) or item
+            if message_id is None or not str(message_id).strip():
+                _logger.warning("Pending item without message ID: %r", item)
                 continue
+            ids.append(str(message_id).strip())
+        _logger.debug("Received %d pending messages", len(ids))
+        return ids
 
+    def _parse(self, message_id: str, retrieved: Any) -> MessageData:
+        """Convert a ``retrieveMessage`` response into :class:`MessageData`. Never raises."""
+        header: dict[str, Any] = {}
+        payload: list[dict[str, Any]] = []
+        error: str | None = None
+        try:
+            header = get_dict_header(retrieved.header.ebMSHeaderInfo.UserMessage)
+        except Exception as exc:
+            error = f"Cannot parse header: {_describe(exc)}"
+            _logger.exception("Message %s: cannot parse header", message_id)
+        else:
             try:
-                if self.client is None:
-                    raise RuntimeError("Client not initialized")
-                retrieved = self.client.service.retrieveMessage(messageID=message_id)
-            except Fault as fault:
-                _logger.exception("Fault code: %s, Fault string: %s", fault.code, fault.detail)
-                continue
-            except Exception:
-                _logger.exception("Error retrieving message %s", message_id)
-                continue
+                payload = get_payload(header, retrieved.body)
+            except Exception as exc:
+                error = f"Cannot parse payload: {_describe(exc)}"
+                _logger.exception("Message %s: cannot parse payload", message_id)
 
-            header_data = get_dict_header(retrieved.header.ebMSHeaderInfo.UserMessage)
-            message = MessageData(
-                messageId=message_id,
-                header=header_data,
-                payload=get_payload(header_data, retrieved.body),
+        message = MessageData(messageId=message_id, header=header, payload=payload, error=error)
+        if error is not None:
+            message["payload"] = _raw_payloads(getattr(retrieved, "body", None))
+            message["raw"] = retrieved
+            _logger.error("Message %s was retrieved but not parsed; yielding it with error: %s", message_id, error)
+        return message
+
+    def retrieve_message(self, message_id: str) -> MessageData:
+        """Retrieve one message by ID and parse it.
+
+        After this call Domibus treats the message as downloaded. Parsing problems do not
+        raise: they are reported in ``MessageData["error"]``.
+
+        :raises Fault: SOAP Fault from ``retrieveMessage``.
+        :raises Exception: Transport errors (including timeouts).
+        """
+        retrieved = self._get_client().service.retrieveMessage(messageID=message_id)
+        return self._parse(message_id, retrieved)
+
+    def _record_failure(self, message_id: str, exc: BaseException) -> None:
+        count = self._retrieve_failures.get(message_id, 0) + 1
+        self._retrieve_failures[message_id] = count
+        if isinstance(exc, Fault):
+            reason = f"Fault code={exc.code}, string={exc.message}"
+        else:
+            reason = _describe(exc)
+        if count == 1:
+            # Full traceback once; afterwards one line per poll.
+            _logger.error("retrieveMessage %s failed: %s", message_id, reason, exc_info=exc)
+        else:
+            _logger.error(
+                "retrieveMessage %s failed again (%d times in a row, still pending in Domibus): %s",
+                message_id,
+                count,
+                reason,
+            )
+        if isinstance(exc, _TRANSPORT_ERRORS):
+            _logger.warning(
+                "retrieveMessage %s hit a transport error; Domibus may already have marked it as "
+                "downloaded. If it is not listed as pending again, check it in Domibus.",
+                message_id,
             )
 
+    def receive_message(self) -> Generator[MessageData, None, None]:
+        """Yield every pending message, one ``retrieveMessage`` per step.
+
+        - ``listPendingMessages`` errors (Fault, timeout, WSDL load) are raised from the
+          first ``next()``, nothing has been retrieved at that point.
+        - A message whose header/payload cannot be parsed is still yielded, with
+          ``error`` set (see :class:`MessageData`): it is never dropped.
+        - A ``retrieveMessage`` Fault skips that ID (it stays pending in Domibus and is
+          retried on the next poll); repeated failures are logged as one line each.
+        - A transport error or timeout on ``retrieveMessage`` ends the batch, so one
+          ``next()`` makes at most one call after the list request that can hang for
+          ``operation_timeout``.
+        """
+        pending = self._get_pending()
+        # Forget failure counters of messages that are no longer pending.
+        for stale in set(self._retrieve_failures) - set(pending):
+            del self._retrieve_failures[stale]
+
+        for message_id in pending:
+            try:
+                message = self.retrieve_message(message_id)
+            except Exception as exc:
+                self._record_failure(message_id, exc)
+                if isinstance(exc, _TRANSPORT_ERRORS):
+                    _logger.warning("Stopping this batch after a transport error; the rest is retried next poll")
+                    return
+                continue
+
+            if self._retrieve_failures.pop(message_id, None):
+                _logger.info("retrieveMessage %s succeeded after earlier failures", message_id)
             _logger.debug("Retrieved message %s", message_id)
             yield message
         _logger.debug("No more messages to retrieve")
