@@ -1,18 +1,26 @@
 import base64
 import logging
+import threading
 import uuid
 from collections.abc import Generator, Sequence
 from io import BytesIO
-from typing import Any, NotRequired, TypedDict
+from types import TracebackType
+from typing import Any, NotRequired, Self, TypedDict
 
 from pymtom_xop import MtomAttachment, MtomTransport
+from requests import Session
 from zeep import Client, Settings, Transport
+from zeep.cache import Base as CacheBase
 from zeep.exceptions import Fault
-from zeep.plugins import HistoryPlugin
+from zeep.plugins import HistoryPlugin, Plugin
+from zeep.wsdl import Document
 
 from pyAS4.header import Header, get_dict_header
 
 _logger = logging.getLogger(__name__)
+
+# Real class for isinstance checks; ``Document`` itself is what loads the WSDL.
+_DocumentType = Document
 
 
 class MessageData(TypedDict):
@@ -113,38 +121,25 @@ def get_payload(user_message: dict[str, Any], body: Any) -> list[dict[str, str]]
 
 class AS4Client:
     """
-    Summary of what the class does.
+    Base class for AS4 clients: keeps the WSDL location, transport, plugins and header.
 
-    The AS4Client class is responsible for creating and managing an AS4 client
-    instance. It initializes the necessary elements such as WSDL, transport,
-    plugins, and header to set up the client properly. This class serves to
-    facilitate communication in the context of AS4-based message exchange by
-    leveraging the provided configuration data.
-
-    :ivar wsdl: The URL or path to the WSDL describing the service. This is a
-        critical component for initializing the client.
-    :type wsdl: str
-    :ivar transport: The transport object that handles the communication layer for
-        the AS4 client.
-    :type transport: Transport
-    :ivar plugins: A list of plugins, such as HistoryPlugin, used for message
-        handling, logging, or other custom processing needs.
-    :type plugins: list[HistoryPlugin]
-    :ivar header: The AS4-specific header required for processing and transmitting
-        requests through the client.
-    :type header: Header
+    :ivar wsdl: The URL or path to the WSDL (or an already parsed
+        :class:`zeep.wsdl.Document`).
+    :ivar transport: The transport object that handles the communication layer.
+    :ivar plugins: zeep plugins, such as HistoryPlugin.
+    :ivar header: The AS4 header used for outgoing messages (optional).
     """
 
     def __init__(
         self,
-        wsdl: str,
-        transport: Transport,
-        plugins: list[HistoryPlugin],
+        wsdl: str | Document,
+        transport: Transport | None,
+        plugins: Sequence[Plugin] | None,
         header: Header | None,
     ):
         self.wsdl = wsdl
-        self.transport: Transport = transport
-        self.plugins = plugins
+        self.transport = transport
+        self.plugins: list[Plugin] = list(plugins or [])
         self.header = header
 
         self.settings = Settings(strict=False, xml_huge_tree=True)
@@ -156,61 +151,138 @@ class MtomTransportProtocol(Transport):
 
 
 class AS4Send(AS4Client):
+    """
+    Reusable, thread-safe AS4 sender (Domibus ``submitMessage``).
+
+    Create one instance per service and call :meth:`send_message` as many times as
+    needed, also from several threads (for example via ``asyncio.to_thread``).
+    The WSDL is parsed once, lazily, and shared; the HTTP session is shared; every
+    call gets its own :class:`MtomTransport` with only its own attachments and its
+    own copy of the header.
+
+    Recommended::
+
+        sender = AS4Send(wsdl=WSDL_URL, session=session, plugins=[history])
+        sender.send_message(payloads, header=header)
+
+    The older form ``AS4Send(wsdl, transport=MtomTransport(...), plugins, header)``
+    followed by ``send_message(payloads)`` still works: ``session``, ``cache`` and
+    timeouts are taken from ``transport``, but attachments are no longer added to it.
+    """
+
     def __init__(
         self,
-        wsdl: str,
-        transport: MtomTransportProtocol,
-        plugins: list[HistoryPlugin],
-        header: Header,
+        wsdl: str | Document,
+        transport: Transport | None = None,
+        plugins: Sequence[Plugin] | None = None,
+        header: Header | None = None,
+        *,
+        session: Session | None = None,
+        cache: CacheBase | None = None,
+        timeout: int = 300,
+        operation_timeout: int | None = None,
     ):
         """
-        Initializes the client with a specific WSDL, transport, plugin list, and header.
-        The transport must be an instance of MtomTransport. This class is a specialized
-        client designed for handling SOAP requests with MTOM support by extending the
-        base client functionality.
-
-        :param wsdl: WSDL file location as a string for constructing the SOAP client.
-        :param transport: Transport layer used for communication, which must be an
-            instance of MtomTransport.
-        :param plugins: List of `HistoryPlugin` used to capture and manipulate outgoing
-            or incoming messages within the client.
-        :param header: SOAP request header to include in all outgoing requests.
-        :raises TypeError: If the provided `transport` is not an instance of
-            `MtomTransport`.
+        :param wsdl: WSDL URL, path, or an already parsed :class:`zeep.wsdl.Document`.
+        :param transport: (Legacy) a zeep ``Transport``/``MtomTransport`` used only as a
+            source of ``session``, ``cache`` and timeouts. Takes precedence over the
+            corresponding keyword arguments.
+        :param plugins: zeep plugins used for every call. They are shared between calls
+            (and threads), so they must be safe for that use.
+        :param header: Default header used when :meth:`send_message` gets none.
+            It is never modified.
+        :param session: Shared ``requests.Session``. If omitted (and no ``transport``),
+            the instance creates one and closes it in :meth:`close`.
+        :param cache: zeep cache used when loading the WSDL.
+        :param timeout: Timeout for loading the WSDL (``zeep.Transport`` ``timeout``).
+        :param operation_timeout: Timeout for the ``submitMessage`` POST.
+        :raises TypeError: If ``transport`` is not a zeep ``Transport``.
         """
-        if not isinstance(transport, MtomTransport):
-            raise TypeError("Transport must be an instance of MtomTransport")
+        if transport is not None and not isinstance(transport, Transport):
+            raise TypeError("Transport must be an instance of zeep.Transport (e.g. MtomTransport)")
 
         super().__init__(wsdl, transport, plugins, header)
-        self.transport = transport
-        self.header = header
 
-    def send_message(self, payload: Sequence[Payload]) -> Any:
+        self._extra_headers: dict[str, str] = {}
+        if transport is not None:
+            session = getattr(transport, "session", None)
+            cache = getattr(transport, "cache", None)
+            timeout = getattr(transport, "load_timeout", timeout)
+            operation_timeout = getattr(transport, "operation_timeout", None)
+            self._extra_headers = dict(getattr(transport, "headers", None) or {})
+
+        self._owns_session = session is None
+        self.session: Session = session if session is not None else Session()
+        self.cache = cache
+        self.timeout = timeout
+        self.operation_timeout = operation_timeout
+
+        # Creating a zeep Transport mounts the file:// adapter and sets User-Agent on the
+        # session. Do it once here, so later per-call transports only overwrite existing
+        # keys and never resize the session's dicts while another thread uses them.
+        self._loader = Transport(
+            cache=self.cache,
+            timeout=self.timeout,
+            operation_timeout=self.operation_timeout,
+            session=self.session,
+        )
+
+        self._wsdl_lock = threading.Lock()
+        self._document: Document | None = wsdl if isinstance(wsdl, _DocumentType) else None
+
+    def _get_document(self) -> Document:
+        """Return the parsed WSDL, parsing it once. A failed load is not cached."""
+        document = self._document
+        if document is not None:
+            return document
+        with self._wsdl_lock:
+            if self._document is None:
+                _logger.debug("Loading WSDL %s", self.wsdl)
+                # zeep annotates `transport` as type[Transport], but it takes an instance.
+                self._document = Document(self.wsdl, self._loader, settings=self.settings)  # type: ignore[arg-type]
+            return self._document
+
+    def _new_transport(self, files: list[MtomAttachment]) -> MtomTransport:
+        transport = MtomTransport(
+            cache=self.cache,
+            timeout=self.timeout,
+            operation_timeout=self.operation_timeout,
+            session=self.session,
+        )
+        if self._extra_headers:
+            transport.update_headers(dict(self._extra_headers))
+        transport.add_files(files=files)
+        return transport
+
+    def send_message(self, payloads: Sequence[Payload], header: Header | None = None) -> Any:
         """
-        Sends a message by preparing and attaching payload data to the transport, then
-        initializing a SOAP client for further communication.
+        Send one AS4 message with the given payloads.
 
-        This method prepares the provided payload, converts it into attachments, and
-        adds these attachments to the transport mechanism. The SOAP client is then
-        initialized utilizing the configured WSDL, transport, settings, and plugins.
+        Builds the MTOM attachments, a fresh :class:`MtomTransport` on the shared session
+        and a zeep ``Client`` on the shared WSDL, adds PartInfo to a copy of the header
+        and calls ``submitMessage``. Neither ``header`` nor the default header is changed.
 
-        :param payload: A list of dictionaries, where each dictionary contains the
-            necessary data to be sent as part of the operation.
-        :type payload: list[dict]
+        :param payloads: Payloads of this message only.
+        :param header: Header for this message; defaults to the one given to the constructor.
+        :return: The ``submitMessage`` response.
+        :raises RuntimeError: If no header is given here or in the constructor.
         """
-        if self.header is None:
+        base_header = header if header is not None else self.header
+        if base_header is None:
             raise RuntimeError("Header is required to send a message")
 
-        attach = attachment(payload)
-        self.transport.add_files(files=attach)  # type: ignore
+        attach = attachment(payloads)
+        message_header = base_header.copy()
 
-        self.client = Client(
-            wsdl=self.wsdl,
-            transport=self.transport,
+        client = Client(
+            wsdl=self._get_document(),
+            transport=self._new_transport(attach),
             settings=self.settings,
             plugins=self.plugins,
         )
-        PayloadType = self.client.get_type("ns0:LargePayloadType")  # NOSONAR
+        self.client = client
+
+        PayloadType = client.get_type("ns0:LargePayloadType")  # NOSONAR
         bodyload_obj = None
         payload_objs = []
 
@@ -222,11 +294,11 @@ class AS4Send(AS4Client):
                 payloadId=payload_id,
                 contentType=file.content_type,
             )
-            self.header.payload_append([{"href": payload_id, "mimetype": file.content_type}])
+            message_header.payload_append([{"href": payload_id, "mimetype": file.content_type}])
             payload_objs.append(obj)
         try:
-            response = self.client.service.submitMessage(
-                _soapheaders=[self.header.element],
+            response = client.service.submitMessage(
+                _soapheaders=[message_header.element],
                 payload=payload_objs,
                 bodyload=bodyload_obj,
             )
@@ -238,6 +310,22 @@ class AS4Send(AS4Client):
             raise
         _logger.info("Message sent successfully: %s", response)
         return response
+
+    def close(self) -> None:
+        """Close the HTTP session if this instance created it."""
+        if self._owns_session:
+            self.session.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
 
 class AS4Receive(AS4Client):
