@@ -388,7 +388,8 @@ class TestReusableAS4Send:
         assert len(fake_client.instances) == 1
 
     def test_parallel_calls_do_not_mix_attachments(self, fake_client, fake_document):
-        sender = AS4Send("http://example.com/wsdl", header=_real_header())
+        header = _real_header()
+        sender = AS4Send("http://example.com/wsdl", header=header)
         jobs = [[f"m{i}-p{j}" for j in range(i % 3 + 1)] for i in range(40)]
 
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -400,7 +401,7 @@ class TestReusableAS4Send:
         expected = sorted(([f"cid:{c}" for c in cids] for cids in jobs))
         assert [s["hrefs"] for s in submitted] == expected
         assert [s["transport_cids"] for s in submitted] == expected
-        assert _part_hrefs(sender.header.element) == []
+        assert _part_hrefs(header.element) == []
 
     def test_legacy_call_with_external_transport(self, fake_client, fake_document):
         session = Session()
@@ -443,9 +444,9 @@ class TestReusableAS4Send:
             session_class.return_value.close.assert_called_once()
 
     def test_transport_session_is_not_closed(self):
-        transport = Transport(session=Mock(spec=Session, adapters={}, headers={}))
-        AS4Send("http://example.com/wsdl", transport=transport).close()
-        transport.session.close.assert_not_called()
+        session = Mock(spec=Session, adapters={}, headers={})
+        AS4Send("http://example.com/wsdl", transport=Transport(session=session)).close()
+        session.close.assert_not_called()
 
 
 class TestHeaderCopy:
