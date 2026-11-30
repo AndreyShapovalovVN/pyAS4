@@ -45,13 +45,14 @@ pyAS4 надає удосконалений клієнт для роботи з 
 
 `AS4Send` і `AS4Receive` використовують однакові параметри інфраструктури:
 
-- `wsdl` — URL або локальний шлях до WSDL AS4/Domibus-сервісу.
+- `wsdl` — URL або локальний шлях до WSDL AS4/Domibus-сервісу. `AS4Send` також приймає вже розібраний
+  `zeep.wsdl.Document`.
 
-- `transport` — транспорт Zeep. Для `AS4Send` обов'язково потрібен
-  `MtomTransport`, оскільки вихідні файли передаються як MTOM/XOP-вкладення.
+- `transport` — транспорт Zeep. Для `AS4Receive` це основний транспорт. Для `AS4Send` параметр необов'язковий і
+  залишений для сумісності (див. нижче).
 
-- `plugins` — список плагінів Zeep, наприклад `[HistoryPlugin()]`. Якщо плагіни не потрібні, слід передати порожній
-  список `[]`.
+- `plugins` — список плагінів Zeep, наприклад `[HistoryPlugin()]`. Якщо плагіни не потрібні, можна передати
+  порожній список `[]` або нічого не передавати.
 
 Різниця між клієнтами стосується лише даних AS4: для відправлення потрібен повний
 `Header`, а для отримання достатньо `c4_party_id` (`finalRecipient`).
@@ -62,27 +63,52 @@ pyAS4 надає удосконалений клієнт для роботи з 
 
 ```python
 AS4Send(
-    wsdl: str,
-transport: MtomTransport,
-plugins: list[HistoryPlugin],
-header: Header,
+    wsdl: str | zeep.wsdl.Document,
+    transport: zeep.Transport | None = None,   # застарілий спосіб, див. нижче
+    plugins: Sequence[Plugin] | None = None,
+    header: Header | None = None,              # заголовок за замовчуванням
+    *,
+    session: requests.Session | None = None,
+    cache: zeep.cache.Base | None = None,      # кеш для завантаження WSDL
+    timeout: int = 300,                        # таймаут завантаження WSDL
+    operation_timeout: int | None = None,      # таймаут виклику submitMessage
 )
 ```
+
+Рекомендований спосіб — **один екземпляр `AS4Send` на сервіс**, створений при старті:
+
+- WSDL розбирається ліниво, лише один раз (під `threading.Lock`). Якщо завантаження впало, помилка не кешується:
+  наступний виклик пробує знову.
+- HTTP-сесія спільна для всіх відправок.
+- Кожен виклик `send_message()` створює власний `MtomTransport` лише з вкладеннями цього повідомлення та додає
+  `PartInfo` до **копії** заголовка. Ні заголовок із конструктора, ні заголовок, переданий у виклик, не змінюються.
+
+Тому один екземпляр можна безпечно використовувати повторно, зокрема з кількох потоків
+(`asyncio.to_thread`, `ThreadPoolExecutor`). Плагіни спільні для всіх викликів, тож вони теж мають бути
+придатні для такого використання (наприклад, `HistoryPlugin` зберігатиме останні запити з усіх потоків).
 
 Повний `Header` потрібен для формування ebMS-заголовка, включно з інформацією про сторони C1–C4, сервіс, дію,
 conversation ID і вкладення.
 
 ```python
-from pymtom_xop import MtomTransport
+from requests import Session
 from zeep.exceptions import Fault
 from zeep.plugins import HistoryPlugin
 
 from pyAS4.AS4Client import AS4Send
 from pyAS4.header import Header
 
-transport = MtomTransport()
-plugins = [HistoryPlugin()]
+session = Session()
+session.auth = ("domibus-user", "domibus-password")
 
+# Один раз при старті сервісу.
+sender = AS4Send(
+    wsdl="https://domibus.example.eu/services/backend?wsdl",
+    session=session,
+    plugins=[HistoryPlugin()],
+)
+
+# На кожне повідомлення — власний заголовок і payload.
 header = Header(
     c1_party_id="original-sender",
     c1_party_id_type="urn:example:identifier:sender",
@@ -101,13 +127,6 @@ header = Header(
 header.add_message_property("requestId", "request-123")
 header.add_message_property("trackingId", "tracking-456", property_type="urn:example:tracking")
 
-sender = AS4Send(
-    wsdl="https://domibus.example.eu/services/backend?wsdl",
-    transport=transport,
-    plugins=plugins,
-    header=header,
-)
-
 payloads = [
     {
         "content": b"<EvidenceRequest>...</EvidenceRequest>",
@@ -122,10 +141,35 @@ payloads = [
 ]
 
 try:
-    response = sender.send_message(payloads)
+    response = sender.send_message(payloads, header=header)
+    # в asyncio: await asyncio.to_thread(sender.send_message, payloads, header=header)
 except Fault as exc:
     print(f"Domibus відхилив повідомлення: {exc}")
+
+# При зупинці сервісу.
+sender.close()
 ```
+
+`close()` закриває HTTP-сесію лише тоді, коли `AS4Send` створив її сам (не було передано ні `session`, ні
+`transport`). `AS4Send` також можна використовувати як контекстний менеджер: `with AS4Send(...) as sender: ...`.
+
+#### Сумісний (старий) спосіб
+
+Старий виклик працює як раніше:
+
+```python
+sender = AS4Send(
+    wsdl="https://domibus.example.eu/services/backend?wsdl",
+    transport=MtomTransport(session=session),
+    plugins=[HistoryPlugin()],
+    header=header,
+)
+response = sender.send_message(payloads)
+```
+
+Якщо передано `transport`, з нього беруться `session`, `cache`, таймаути та додаткові HTTP-заголовки
+`MtomTransport.headers`, але вкладення в нього більше не додаються, а `header` більше не змінюється. Якщо `header` не
+передано ні в конструктор, ні у виклик, `send_message()` викидає `RuntimeError`.
 
 Контракт одного елемента `payload`:
 
@@ -142,7 +186,7 @@ class Payload(TypedDict):
 Сигнатура методу:
 
 ```python
-def send_message(self, payload: Sequence[Payload]) -> Any:
+def send_message(self, payloads: Sequence[Payload], header: Header | None = None) -> Any:
     ...
 ```
 
@@ -153,7 +197,8 @@ def send_message(self, payload: Sequence[Payload]) -> Any:
 
 - `cid` (`str`, необов'язковий) — Content-ID вкладення. Якщо значення не передано, бібліотека генерує UUID.
 
-`send_message()` додає вкладення до MTOM-транспорту, формує `PayloadInfo`, викликає SOAP-операцію `submitMessage` і
+`send_message()` створює MTOM-транспорт із вкладеннями цього виклику, формує `PayloadInfo` у копії заголовка,
+викликає SOAP-операцію `submitMessage` і
 повертає відповідь Zeep без додаткового перетворення. SOAP Fault та інші транспортні помилки логуються і передаються
 виклику користувача.
 

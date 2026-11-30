@@ -1,6 +1,8 @@
 # pyrefly: ignore [missing-import]
 
 import base64
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from io import BytesIO
 from types import SimpleNamespace
@@ -8,8 +10,10 @@ from unittest.mock import Mock, patch
 
 import pytest
 from pymtom_xop import MtomAttachment, MtomTransport
-from zeep import Client
+from requests import Session
+from zeep import Client, Transport
 from zeep.exceptions import Fault
+from zeep.wsdl import Document
 
 from pyAS4.AS4Client import AS4Client, AS4Receive, AS4Send, Payload, _norm_cid, _open_io, attachment, get_payload
 from pyAS4.header import Header, _payload_info
@@ -209,14 +213,17 @@ class TestHeader:
 
 
 class TestAS4Send:
+    @patch("pyAS4.AS4Client.Document")
     @patch("pyAS4.AS4Client.Client")
     @patch("pyAS4.AS4Client.attachment")
-    def test_as4send_send_message(self, mock_attachment_func, mock_client_class):
+    def test_as4send_send_message(self, mock_attachment_func, mock_client_class, _mock_document):
         transport = Mock(spec=MtomTransport)
         header = Mock(spec=Header)
         header.element = Mock()
+        header.copy.return_value = header
         mock_attach = Mock(spec=MtomAttachment)
         mock_attach.get_cid.return_value = b"test-cid"
+        mock_attach.cid = "<test-cid>"
         mock_attach.content_type = "text/plain"
         mock_attachment_func.return_value = [mock_attach]
         mock_zeep_client = Mock(spec=Client)
@@ -236,6 +243,225 @@ class TestAS4Send:
         mock_client_class.return_value = mock_zeep_client
         client = AS4Send("http://example.com/wsdl", transport, [], header)
         assert client.send_message([{"content": b"test", "content_type": "text/plain"}]) == "success"
+
+
+_EB3 = "{http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/}"
+
+
+def _real_header() -> Header:
+    return Header("c1", "type-1", "c2", "type-2", "c3", "type-3", "c4", "type-4")
+
+
+def _part_hrefs(element) -> list[str]:
+    return [part.get("href") for part in element.iter(f"{_EB3}PartInfo")]
+
+
+class _FakeClient:
+    """Stands in for zeep.Client and records what one send_message call submitted."""
+
+    instances: list["_FakeClient"] = []
+    lock = threading.Lock()
+
+    def __init__(self, wsdl, transport, settings, plugins):
+        self.wsdl = wsdl
+        self.transport = transport
+        self.settings = settings
+        self.plugins = plugins
+        self.submitted: dict = {}
+        self.service = SimpleNamespace(submitMessage=self._submit)
+        with self.lock:
+            self.instances.append(self)
+
+    @staticmethod
+    def get_type(_name):
+        return lambda **kwargs: SimpleNamespace(**kwargs)
+
+    def _submit(self, *, _soapheaders, payload, bodyload):
+        self.submitted = {
+            "hrefs": _part_hrefs(_soapheaders[0]),
+            "payload_ids": [p.payloadId for p in payload],
+            "transport_cids": [f"cid:{_norm_cid(f.get_cid())}" for f in self.transport.files],
+        }
+        return {"messageID": "id-" + "-".join(self.submitted["payload_ids"])}
+
+
+@pytest.fixture
+def fake_client():
+    _FakeClient.instances = []
+    with patch("pyAS4.AS4Client.Client", _FakeClient):
+        yield _FakeClient
+
+
+@pytest.fixture
+def fake_document():
+    with patch("pyAS4.AS4Client.Document") as document_class:
+        document_class.return_value = Mock(name="document")
+        yield document_class
+
+
+def _payloads(*cids: str) -> list[Payload]:
+    return [{"content": f"<{cid}/>", "content_type": "application/xml", "cid": cid} for cid in cids]
+
+
+class TestReusableAS4Send:
+    def test_wsdl_parsed_once_for_several_calls(self, fake_client, fake_document):
+        sender = AS4Send("http://example.com/wsdl", header=_real_header())
+
+        sender.send_message(_payloads("a"))
+        sender.send_message(_payloads("b"))
+
+        fake_document.assert_called_once()
+        assert fake_document.call_args.args[0] == "http://example.com/wsdl"
+        assert fake_document.call_args.kwargs["settings"] is sender.settings
+        assert all(c.wsdl is fake_document.return_value for c in fake_client.instances)
+
+    def test_preparsed_document_is_used_as_is(self, fake_client, fake_document):
+        document = Mock(spec=Document)
+        sender = AS4Send(document, header=_real_header())
+
+        sender.send_message(_payloads("a"))
+
+        fake_document.assert_not_called()
+        assert fake_client.instances[0].wsdl is document
+
+    def test_attachments_and_part_info_are_isolated(self, fake_client, fake_document):
+        header = _real_header()
+        xml_before = header.xml
+        sender = AS4Send("http://example.com/wsdl", header=header)
+
+        sender.send_message(_payloads("first-1", "first-2"))
+        sender.send_message(_payloads("second"))
+
+        first, second = (c.submitted for c in fake_client.instances)
+        assert first["hrefs"] == ["cid:first-1", "cid:first-2"]
+        assert first["transport_cids"] == ["cid:first-1", "cid:first-2"]
+        assert second["hrefs"] == ["cid:second"]
+        assert second["payload_ids"] == ["cid:second"]
+        assert second["transport_cids"] == ["cid:second"]
+        assert header.xml == xml_before
+        assert _part_hrefs(header.element) == []
+
+    def test_header_per_call_is_not_modified(self, fake_client, fake_document):
+        sender = AS4Send("http://example.com/wsdl")
+        header = _real_header()
+
+        sender.send_message(_payloads("a"), header=header)
+        sender.send_message(_payloads("b"), header=header)
+
+        assert _part_hrefs(header.element) == []
+        assert [c.submitted["hrefs"] for c in fake_client.instances] == [["cid:a"], ["cid:b"]]
+
+    def test_header_required(self, fake_client, fake_document):
+        sender = AS4Send("http://example.com/wsdl")
+
+        with pytest.raises(RuntimeError, match="Header is required"):
+            sender.send_message(_payloads("a"))
+        fake_document.assert_not_called()
+
+    def test_new_transport_per_call_with_shared_session(self, fake_client, fake_document):
+        session = Session()
+        sender = AS4Send(
+            "http://example.com/wsdl",
+            header=_real_header(),
+            session=session,
+            operation_timeout=7,
+        )
+
+        sender.send_message(_payloads("a"))
+        sender.send_message(_payloads("b"))
+
+        first, second = (c.transport for c in fake_client.instances)
+        assert isinstance(first, MtomTransport) and isinstance(second, MtomTransport)
+        assert first is not second
+        assert first.session is session and second.session is session
+        assert first.operation_timeout == 7
+
+    def test_failed_wsdl_load_is_retried(self, fake_client, fake_document):
+        fake_document.side_effect = [ConnectionError("domibus down"), Mock(name="document")]
+        sender = AS4Send("http://example.com/wsdl", header=_real_header())
+
+        with pytest.raises(ConnectionError):
+            sender.send_message(_payloads("a"))
+        assert sender.send_message(_payloads("b")) == {"messageID": "id-cid:b"}
+
+        assert fake_document.call_count == 2
+        assert len(fake_client.instances) == 1
+
+    def test_parallel_calls_do_not_mix_attachments(self, fake_client, fake_document):
+        sender = AS4Send("http://example.com/wsdl", header=_real_header())
+        jobs = [[f"m{i}-p{j}" for j in range(i % 3 + 1)] for i in range(40)]
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda cids: sender.send_message(_payloads(*cids)), jobs))
+
+        fake_document.assert_called_once()
+        assert results == [{"messageID": "id-" + "-".join(f"cid:{c}" for c in cids)} for cids in jobs]
+        submitted = sorted((c.submitted for c in fake_client.instances), key=lambda s: s["payload_ids"])
+        expected = sorted(([f"cid:{c}" for c in cids] for cids in jobs))
+        assert [s["hrefs"] for s in submitted] == expected
+        assert [s["transport_cids"] for s in submitted] == expected
+        assert _part_hrefs(sender.header.element) == []
+
+    def test_legacy_call_with_external_transport(self, fake_client, fake_document):
+        session = Session()
+        cache = Mock()
+        legacy_transport = MtomTransport(cache=cache, timeout=11, operation_timeout=22, session=session)
+        legacy_transport.update_headers({"X-Custom": "1"})
+        header = _real_header()
+        sender = AS4Send("http://example.com/wsdl", legacy_transport, [], header)
+
+        assert sender.send_message(_payloads("a")) == {"messageID": "id-cid:a"}
+        sender.send_message(_payloads("b"))
+
+        assert legacy_transport.files == []
+        assert _part_hrefs(header.element) == []
+        transport = fake_client.instances[1].transport
+        assert transport is not legacy_transport
+        assert transport.session is session
+        assert transport.cache is cache
+        assert transport.load_timeout == 11
+        assert transport.operation_timeout == 22
+        assert transport.headers["X-Custom"] == "1"
+        assert fake_client.instances[1].submitted["transport_cids"] == ["cid:b"]
+
+    def test_rejects_non_transport(self):
+        with pytest.raises(TypeError):
+            AS4Send("http://example.com/wsdl", transport=object())  # type: ignore[arg-type]
+
+    def test_close_only_closes_own_session(self):
+        external = Mock(spec=Session)
+        external.adapters = {}
+        external.headers = {}
+        AS4Send("http://example.com/wsdl", session=external).close()
+        external.close.assert_not_called()
+
+        with patch("pyAS4.AS4Client.Session") as session_class:
+            session_class.return_value.adapters = {}
+            session_class.return_value.headers = {}
+            with AS4Send("http://example.com/wsdl"):
+                pass
+            session_class.return_value.close.assert_called_once()
+
+    def test_transport_session_is_not_closed(self):
+        transport = Transport(session=Mock(spec=Session, adapters={}, headers={}))
+        AS4Send("http://example.com/wsdl", transport=transport).close()
+        transport.session.close.assert_not_called()
+
+
+class TestHeaderCopy:
+    def test_copy_is_independent(self):
+        header = _real_header()
+        header.add_message_property("p1", "v1")
+
+        clone = header.copy()
+        clone.payload_append([{"href": "cid:x", "mimetype": "text/plain"}])
+        clone.add_message_property("p2", "v2")
+
+        assert _part_hrefs(clone.element) == ["cid:x"]
+        assert _part_hrefs(header.element) == []
+        assert b"p2" not in header.xml
+        assert b"p1" in clone.xml
+        assert clone.conversationid == header.conversationid
 
 
 class TestAS4Receive:

@@ -1,5 +1,7 @@
 import logging
 import uuid
+from copy import copy as _copy
+from copy import deepcopy
 
 from lxml import etree
 
@@ -223,6 +225,17 @@ class Header:
                     _nsmap("eb3", "Property"),
                     attrib={"name": "CompressionType"},
                 ).text = payload["CompressionType"]
+
+    def copy(self) -> "Header":
+        """Return an independent copy of this header, including its XML tree.
+
+        PartInfo or MessageProperties added to the copy do not change the original.
+        """
+        new = _copy(self)
+        new._xml = deepcopy(self._xml)
+        new.pay_load_info = new._xml.find(f".//{_nsmap('eb3', 'PayloadInfo')}")
+        new._message_properties = new._xml.find(f".//{_nsmap('eb3', 'MessageProperties')}")
+        return new
 
     @property
     def element(self) -> etree._Element:
