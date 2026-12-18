@@ -2,26 +2,49 @@ import base64
 import logging
 import threading
 import uuid
+import warnings
 from collections.abc import Generator, Sequence
 from io import BytesIO
 from types import TracebackType
-from typing import Any, NotRequired, Self, TypedDict
+from typing import Any, Literal, NotRequired, Self, TypedDict
 
 from pymtom_xop import MtomAttachment, MtomTransport
 from requests import Session
-from requests.exceptions import RequestException
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import RequestException, Timeout
 from zeep import Client, Settings, Transport
 from zeep.cache import Base as CacheBase
 from zeep.exceptions import Fault, TransportError
 from zeep.plugins import Plugin
 from zeep.wsdl import Document
 
+from pyAS4 import rest
 from pyAS4.header import Header, get_dict_header
+from pyAS4.rest import RestPluginClient
 
 _logger = logging.getLogger(__name__)
 
 # Real class for isinstance checks; ``Document`` itself is what loads the WSDL.
 _DocumentType = Document
+
+PluginName = Literal["REST", "WS"]
+_PLUGINS: tuple[str, ...] = ("REST", "WS")
+_WS_DEPRECATION = (
+    'plugin="WS" (Domibus SOAP WS Plugin) is deprecated and will not be supported in Domibus 6.0. '
+    'Use plugin="REST" (Domibus REST Plugin).'
+)
+
+
+def _resolve_plugin(plugin: str) -> PluginName:
+    """Validate the ``plugin`` argument and warn that ``WS`` is deprecated.
+
+    Called from a constructor, so the warning points at the caller's line.
+    """
+    if plugin not in _PLUGINS:
+        raise ValueError(f"plugin must be 'REST' or 'WS', got {plugin!r}")
+    if plugin == "WS":
+        warnings.warn(_WS_DEPRECATION, DeprecationWarning, stacklevel=3)
+    return plugin  # type: ignore[return-value]
 
 
 class MessageData(TypedDict):
@@ -159,7 +182,10 @@ class AS4Client:
     :ivar transport: The transport object that handles the communication layer.
     :ivar plugins: zeep plugins, such as HistoryPlugin.
     :ivar header: The AS4 header used for outgoing messages (optional).
+    :ivar plugin: ``"REST"`` or ``"WS"``, the Domibus plugin this client talks to.
     """
+
+    plugin: PluginName
 
     def __init__(
         self,
@@ -180,6 +206,32 @@ class AS4Client:
         self._document: Document | None = wsdl if isinstance(wsdl, _DocumentType) else None
         self._owns_session = False
         self._loader: Transport | None = None
+
+        # ``self.plugin`` is set by the subclass constructor before this runs.
+        self._rest: RestPluginClient | None = None
+
+    def _setup_rest(
+        self,
+        wsdl: str | Document,
+        transport: Transport | None,
+        username: str | None,
+        password: str | None,
+        operation_timeout: int | None,
+    ) -> None:
+        """Create the REST client on the shared session (plugin ``REST`` only)."""
+        if transport is not None:
+            raise ValueError("transport is supported only with plugin='WS'")
+        if not isinstance(wsdl, str):
+            raise TypeError("With plugin='REST' the first argument is the REST API base URL (str)")
+        if not username or not password:
+            raise ValueError("username and password are required with plugin='REST'")
+        self._rest = RestPluginClient(
+            base_url=wsdl,
+            session=self.session,
+            username=username,
+            password=password,
+            timeout=operation_timeout,
+        )
 
     def _init_session(
         self,
@@ -270,24 +322,36 @@ class AS4Send(AS4Client):
         cache: CacheBase | None = None,
         timeout: int = 300,
         operation_timeout: int | None = None,
+        plugin: PluginName = "WS",
+        username: str | None = None,
+        password: str | None = None,
     ):
         """
         :param wsdl: WSDL URL, path, or an already parsed :class:`zeep.wsdl.Document`.
+            With ``plugin="REST"`` it is the REST API base URL, e.g.
+            ``https://domibus.example.eu/domibus/api/rest-plugin/v1``.
         :param transport: (Legacy) a zeep ``Transport``/``MtomTransport`` used only as a
             source of ``session``, ``cache`` and timeouts. Takes precedence over the
-            corresponding keyword arguments.
+            corresponding keyword arguments. Only with ``plugin="WS"``.
         :param plugins: zeep plugins used for every call. They are shared between calls
-            (and threads), so they must be safe for that use.
+            (and threads), so they must be safe for that use. Only with ``plugin="WS"``.
         :param header: Default header used when :meth:`send_message` gets none.
             It is never modified.
         :param session: Shared ``requests.Session``. If omitted (and no ``transport``),
             the instance creates one and closes it in :meth:`close`.
-        :param cache: zeep cache used when loading the WSDL.
+        :param cache: zeep cache used when loading the WSDL. Only with ``plugin="WS"``.
         :param timeout: Timeout for loading the WSDL (``zeep.Transport`` ``timeout``).
-        :param operation_timeout: Timeout for the ``submitMessage`` POST.
+        :param operation_timeout: Timeout for the ``submitMessage`` POST (or the REST
+            ``POST /messages`` request).
+        :param plugin: ``"REST"`` (Domibus REST Plugin) or ``"WS"`` (Domibus SOAP WS Plugin,
+            the default for now). ``"WS"`` is deprecated and will not be supported in Domibus 6.0.
+        :param username: Basic-auth user; required with ``plugin="REST"``.
+        :param password: Basic-auth password; required with ``plugin="REST"``.
         :raises TypeError: If ``transport`` is not a zeep ``Transport``.
+        :raises ValueError: For an unknown ``plugin`` or missing REST credentials.
         """
-        if transport is not None and not isinstance(transport, Transport):
+        self.plugin = _resolve_plugin(plugin)
+        if self.plugin == "WS" and transport is not None and not isinstance(transport, Transport):
             raise TypeError("Transport must be an instance of zeep.Transport (e.g. MtomTransport)")
 
         super().__init__(wsdl, transport, plugins, header)
@@ -301,6 +365,8 @@ class AS4Send(AS4Client):
             self._extra_headers = dict(getattr(transport, "headers", None) or {})
 
         self._init_session(session, cache, timeout, operation_timeout)
+        if self.plugin == "REST":
+            self._setup_rest(wsdl, transport, username, password, operation_timeout)
 
     def _new_transport(self, files: list[MtomAttachment]) -> MtomTransport:
         transport = MtomTransport(
@@ -324,12 +390,16 @@ class AS4Send(AS4Client):
 
         :param payloads: Payloads of this message only.
         :param header: Header for this message; defaults to the one given to the constructor.
-        :return: The ``submitMessage`` response.
+        :return: The ``submitMessage`` response (``plugin="WS"``) or the ``MessageDetails``
+            JSON of ``POST /messages`` (``plugin="REST"``).
         :raises RuntimeError: If no header is given here or in the constructor.
         """
         base_header = header if header is not None else self.header
         if base_header is None:
             raise RuntimeError("Header is required to send a message")
+
+        if self._rest is not None:
+            return self._send_rest(payloads, base_header)
 
         attach = attachment(payloads)
         message_header = base_header.copy()
@@ -371,6 +441,23 @@ class AS4Send(AS4Client):
         _logger.info("Message sent successfully: %s", response)
         return response
 
+    def _send_rest(self, payloads: Sequence[Payload], header: Header) -> dict[str, Any]:
+        """Send one message through the Domibus REST Plugin (``POST /messages``)."""
+        if self._rest is None:  # pragma: no cover - guarded by send_message
+            raise RuntimeError("REST plugin is not configured")
+        attachments: list[tuple[str, str, bytes | str]] = []
+        for payload in payloads:
+            cid = payload.get("cid") or str(uuid.uuid4())
+            attachments.append((f"cid:{_norm_cid(cid)}", payload["content_type"], payload["content"]))
+        metadata = rest.build_submit_request(header, attachments)
+        try:
+            response = self._rest.submit(metadata)
+        except RequestException:
+            _logger.exception("Error sending message through REST plugin")
+            raise
+        _logger.info("Message submitted via REST plugin: %s", response.get("metadata", {}).get("message_info"))
+        return response
+
 
 def _raw_payloads(body: Any) -> list[dict[str, Any]]:
     """Best-effort list of the attachments in a ``retrieveMessage`` body. Never raises."""
@@ -401,6 +488,9 @@ def _describe(exc: BaseException) -> str:
 # "this one message is broken". After one of these the batch stops, so a single
 # ``next()`` never waits for more than one hanging call after the list request.
 _TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (RequestException, TransportError)
+# REST: an HTTP status (HTTPError) is a problem with one message; only no connection or
+# no answer in time counts as "Domibus is not reachable".
+_REST_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (RequestsConnectionError, Timeout)
 
 
 class AS4Receive(AS4Client):
@@ -443,25 +533,38 @@ class AS4Receive(AS4Client):
         cache: CacheBase | None = None,
         timeout: int = 300,
         operation_timeout: int | None = 120,
+        plugin: PluginName = "WS",
+        username: str | None = None,
+        password: str | None = None,
     ):
         """
         :param wsdl: WSDL URL, path, or an already parsed :class:`zeep.wsdl.Document`.
+            With ``plugin="REST"`` it is the REST API base URL, e.g.
+            ``https://domibus.example.eu/domibus/api/rest-plugin/v1``.
         :param transport: (Legacy) zeep ``Transport`` used as a source of ``session``,
             ``cache`` and timeouts; its values take precedence over the
             keyword arguments (a missing ``operation_timeout`` falls back to the keyword).
-        :param plugins: zeep plugins, e.g. ``[HistoryPlugin()]``.
+            Only with ``plugin="WS"``.
+        :param plugins: zeep plugins, e.g. ``[HistoryPlugin()]``. Only with ``plugin="WS"``.
         :param header: Full header; only ``header.c4_party_id`` is used.
-        :param c4_party_id: ``finalRecipient`` for ``listPendingMessages``; wins over ``header``.
+        :param c4_party_id: ``finalRecipient`` for ``listPendingMessages`` (WS) or the
+            ``final_recipient`` filter (REST); wins over ``header``.
         :param session: Shared ``requests.Session``. If omitted (and no ``transport``), the
             instance creates one and closes it in :meth:`close`.
-        :param cache: zeep cache used when loading the WSDL.
+        :param cache: zeep cache used when loading the WSDL. Only with ``plugin="WS"``.
         :param timeout: Timeout for loading the WSDL.
-        :param operation_timeout: Timeout (seconds) for each SOAP call. ``None`` disables it,
-            which lets a call (and the thread running it) hang forever.
-        :raises ValueError: If neither ``header`` nor ``c4_party_id`` is given.
+        :param operation_timeout: Timeout (seconds) for each SOAP or REST call. ``None``
+            disables it, which lets a call (and the thread running it) hang forever.
+        :param plugin: ``"REST"`` (Domibus REST Plugin) or ``"WS"`` (Domibus SOAP WS Plugin,
+            the default for now). ``"WS"`` is deprecated and will not be supported in Domibus 6.0.
+        :param username: Basic-auth user; required with ``plugin="REST"``.
+        :param password: Basic-auth password; required with ``plugin="REST"``.
+        :raises ValueError: If neither ``header`` nor ``c4_party_id`` is given, or for an
+            unknown ``plugin`` or missing REST credentials.
         :raises TypeError: If ``transport`` is not a zeep ``Transport``.
         """
-        if transport is not None and not isinstance(transport, Transport):
+        self.plugin = _resolve_plugin(plugin)
+        if self.plugin == "WS" and transport is not None and not isinstance(transport, Transport):
             raise TypeError("Transport must be an instance of zeep.Transport")
 
         super().__init__(wsdl, transport, plugins, header)
@@ -480,6 +583,8 @@ class AS4Receive(AS4Client):
                 operation_timeout = legacy_operation_timeout
 
         self._init_session(session, cache, timeout, operation_timeout)
+        if self.plugin == "REST":
+            self._setup_rest(wsdl, transport, username, password, operation_timeout)
 
         self._client_lock = threading.Lock()
         # message ID -> consecutive retrieveMessage failures (cleared on success or when
@@ -577,8 +682,68 @@ class AS4Receive(AS4Client):
         :raises Fault: SOAP Fault from ``retrieveMessage``.
         :raises Exception: Transport errors (including timeouts).
         """
+        if self._rest is not None:
+            return self._rest_to_message(message_id, self._rest.download(message_id))
         retrieved = self._get_client().service.retrieveMessage(messageID=message_id)
         return self._parse(message_id, retrieved)
+
+    def _rest_to_message(self, message_id: str, details: dict[str, Any]) -> MessageData:
+        """Convert a REST ``MessageDetails`` answer into :class:`MessageData`. Never raises.
+
+        Attachments that are not embedded in the answer are fetched one by one. A problem
+        is reported in ``error``; the raw answer is kept in ``raw``.
+        """
+        header: dict[str, Any] = {}
+        payload: list[dict[str, Any]] = []
+        error: str | None = None
+        try:
+            header = rest.message_header(details)
+            for attachment_obj in rest.attachments_of(details):
+                data = rest.attachment_data(attachment_obj)
+                if data is None:
+                    if self._rest is None or attachment_obj.get("id") is None:
+                        raise ValueError(f"attachment {attachment_obj.get('content_id')} has no content")
+                    data = self._rest.get_attachment(message_id, attachment_obj["id"])
+                payload.append(
+                    {
+                        "href": attachment_obj.get("content_id"),
+                        "MimeType": attachment_obj.get("content_type"),
+                        "name": attachment_obj.get("name"),
+                        "content": _decode_content(data),
+                    }
+                )
+        except Exception as exc:
+            error = f"Cannot parse REST message: {_describe(exc)}"
+            payload = []
+            _logger.exception("Message %s: cannot parse REST answer", message_id)
+
+        message = MessageData(messageId=message_id, header=header, payload=payload, error=error)
+        if error is not None:
+            message["raw"] = details
+            _logger.error("Message %s was retrieved but not parsed; yielding it with error: %s", message_id, error)
+        return message
+
+    def _receive_rest(self) -> Generator[MessageData, None, None]:
+        """REST variant of :meth:`receive_message`: list received messages, then download each."""
+        if self._rest is None:  # pragma: no cover - guarded by receive_message
+            raise RuntimeError("REST plugin is not configured")
+        pending = self._rest.list_received_ids(final_recipient=self.c4_party_id)
+        for stale in set(self._retrieve_failures) - set(pending):
+            del self._retrieve_failures[stale]
+
+        for message_id in pending:
+            try:
+                details = self._rest.download(message_id)
+            except Exception as exc:
+                self._record_failure(message_id, exc)
+                if isinstance(exc, _REST_TRANSPORT_ERRORS):
+                    _logger.warning("Stopping this batch after a transport error; the rest is retried next poll")
+                    return
+                continue
+
+            if self._retrieve_failures.pop(message_id, None):
+                _logger.info("download of %s succeeded after earlier failures", message_id)
+            yield self._rest_to_message(message_id, details)
 
     def _record_failure(self, message_id: str, exc: BaseException) -> None:
         count = self._retrieve_failures.get(message_id, 0) + 1
@@ -616,7 +781,15 @@ class AS4Receive(AS4Client):
         - A transport error or timeout on ``retrieveMessage`` ends the batch, so one
           ``next()`` makes at most one call after the list request that can hang for
           ``operation_timeout``.
+
+        With ``plugin="REST"`` the same contract applies: ``GET /messages`` for the
+        received messages, then ``POST .../download-request`` per message. Note that
+        Domibus marks a message as DOWNLOADED on that POST, even if the answer is lost.
         """
+        if self._rest is not None:
+            yield from self._receive_rest()
+            return
+
         pending = self._get_pending()
         # Forget failure counters of messages that are no longer pending.
         for stale in set(self._retrieve_failures) - set(pending):

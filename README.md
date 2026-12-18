@@ -58,6 +58,55 @@ pyAS4 надає удосконалений клієнт для роботи з 
 Різниця між клієнтами стосується лише даних AS4: для відправлення потрібен повний
 `Header`, а для отримання достатньо `c4_party_id` (`finalRecipient`).
 
+### Вибір плагіна Domibus: `plugin="REST"` або `plugin="WS"`
+
+Обидва клієнти приймають `plugin: "REST" | "WS"`:
+
+- `"REST"` — Domibus REST Plugin (REST API `/domibus/api/rest-plugin/v1`, Domibus REST Plugin 1.x).
+  `wsdl` у цьому разі — базова URL-адреса REST API; потрібні `username` і `password` (Basic auth).
+- `"WS"` — Domibus SOAP WS Plugin. Поки що це значення за замовчуванням, але воно **застаріле**: при
+  використанні видається `DeprecationWarning`, а у Domibus 6.0 `WS` перестане підтримуватися.
+
+```python
+import requests
+from pyAS4.AS4Client import AS4Receive, AS4Send
+
+session = requests.Session()
+
+sender = AS4Send(
+    "https://domibus.example.eu/domibus/api/rest-plugin/v1",
+    session=session,
+    plugin="REST",
+    username="blue_gw",
+    password="***",
+    operation_timeout=60,
+)
+sender.send_message(payloads, header=header)  # POST /messages, auto-submit
+
+receiver = AS4Receive(
+    "https://domibus.example.eu/domibus/api/rest-plugin/v1",
+    session=session,
+    plugin="REST",
+    username="red_gw",
+    password="***",
+    c4_party_id="party-4",
+)
+for message in receiver.receive_message():  # GET /messages + POST .../download-request
+    ...
+```
+
+Контракт `receive_message()` однаковий для обох плагінів (`MessageData`). Для REST:
+
+- повідомлення беруться зі статусами `RECEIVED` / `RECEIVED_WITH_WARNINGS` для `final_recipient = c4_party_id`;
+- `download-request` позначає повідомлення як `DOWNLOADED` навіть якщо відповідь не дійшла, тож delivery
+  також at-most-once; повідомлення з помилкою розбору повертаються з `error` і `raw`;
+- вкладення, не вбудовані у відповідь (великі), докачуються окремо;
+- `transport` для REST не підтримується.
+
+Реалізація HTTP-шару — у `pyAS4/rest.py`. Перевірено за OpenAPI-описом REST Plugin 1.0
+(`openapi-1.0.json`); специфікація 1.1 має окремі зміни (наприклад `AgreementRef` у відповіді) — їх
+варто звірити з OpenAPI 1.1 перед продуктивним використанням.
+
 ### Відправлення повідомлень
 
 Контракт конструктора:
@@ -511,7 +560,12 @@ EUPL v1.2
 
 ## Поточна версія
 
-0.3.0
+0.4.0
+
+### Зміни у 0.4.0
+
+- Додано підтримку Domibus REST Plugin: `AS4Send` і `AS4Receive` приймають `plugin="REST"` (+ `username`, `password`).
+- `plugin="WS"` (SOAP) лишається за замовчуванням, але видає `DeprecationWarning`; підтримку буде припинено в Domibus 6.0.
 
 ### Зміни у 0.3.0
 
