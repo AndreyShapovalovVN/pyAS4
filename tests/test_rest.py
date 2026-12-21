@@ -156,7 +156,8 @@ class TestRestSend:
             header=_header(),
         )
 
-        assert result["id"] == 7
+        assert result["messageEntityID"] == "7"
+        assert result["messageID"] == _details(7, [])["metadata"]["message_info"]["message_id"]
         url = session.post.call_args.args[0]
         kwargs = session.post.call_args.kwargs
         assert url == f"{BASE_URL}/messages"

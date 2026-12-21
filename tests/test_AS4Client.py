@@ -246,7 +246,8 @@ class TestAS4Send:
         mock_zeep_client.service.submitMessage.side_effect = submit_message
         mock_client_class.return_value = mock_zeep_client
         client = AS4Send("http://example.com/wsdl", transport, [], header)
-        assert client.send_message([{"content": b"test", "content_type": "text/plain"}]) == "success"
+        result = client.send_message([{"content": b"test", "content_type": "text/plain"}])
+        assert result == {"messageID": "success", "messageEntityID": ""}
 
 
 _EB3 = "{http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/}"
@@ -386,7 +387,7 @@ class TestReusableAS4Send:
 
         with pytest.raises(ConnectionError):
             sender.send_message(_payloads("a"))
-        assert sender.send_message(_payloads("b")) == {"messageID": "id-cid:b"}
+        assert sender.send_message(_payloads("b")) == {"messageID": "id-cid:b", "messageEntityID": ""}
 
         assert fake_document.call_count == 2
         assert len(fake_client.instances) == 1
@@ -400,7 +401,10 @@ class TestReusableAS4Send:
             results = list(pool.map(lambda cids: sender.send_message(_payloads(*cids)), jobs))
 
         fake_document.assert_called_once()
-        assert results == [{"messageID": "id-" + "-".join(f"cid:{c}" for c in cids)} for cids in jobs]
+        expected_results = [
+            {"messageID": "id-" + "-".join(f"cid:{c}" for c in cids), "messageEntityID": ""} for cids in jobs
+        ]
+        assert results == expected_results
         submitted = sorted((c.submitted for c in fake_client.instances), key=lambda s: s["payload_ids"])
         expected = sorted(([f"cid:{c}" for c in cids] for cids in jobs))
         assert [s["hrefs"] for s in submitted] == expected
@@ -415,7 +419,7 @@ class TestReusableAS4Send:
         header = _real_header()
         sender = AS4Send("http://example.com/wsdl", legacy_transport, [], header)
 
-        assert sender.send_message(_payloads("a")) == {"messageID": "id-cid:a"}
+        assert sender.send_message(_payloads("a")) == {"messageID": "id-cid:a", "messageEntityID": ""}
         sender.send_message(_payloads("b"))
 
         assert legacy_transport.files == []
@@ -839,3 +843,32 @@ class TestAS4ReceiveMessages:
         assert zeep_client.retrieveMessage.call_count == 1
         assert next(messages)["messageId"] == "b"
         assert next(messages, None) is None
+
+
+class TestNormalizeSubmitResponse:
+    def test_string(self):
+        from pyAS4.AS4Client import normalize_submit_response
+
+        assert normalize_submit_response("m1") == {"messageID": "m1", "messageEntityID": ""}
+
+    def test_zeep_object_with_entity_id(self):
+        from pyAS4.AS4Client import normalize_submit_response
+
+        zeep_obj = SimpleNamespace(messageID=["m1"], messageEntityID="e1")
+        assert normalize_submit_response(zeep_obj) == {"messageID": "m1", "messageEntityID": "e1"}
+
+    def test_zeep_object_none_values(self):
+        from pyAS4.AS4Client import normalize_submit_response
+
+        assert normalize_submit_response(SimpleNamespace(messageID=None)) == {"messageID": "", "messageEntityID": ""}
+
+    def test_rest_metadata(self):
+        from pyAS4.AS4Client import normalize_submit_response
+
+        rest_json = {"id": 42, "metadata": {"message_info": {"message_id": "m2@x"}}}
+        assert normalize_submit_response(rest_json) == {"messageID": "m2@x", "messageEntityID": "42"}
+
+    def test_plain_dict(self):
+        from pyAS4.AS4Client import normalize_submit_response
+
+        assert normalize_submit_response({"messageID": "m3"}) == {"messageID": "m3", "messageEntityID": ""}

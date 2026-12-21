@@ -77,6 +77,30 @@ class Payload(TypedDict):
     cid: NotRequired[str]
 
 
+class SubmitResult(TypedDict):
+    """Same shape for both plugins: empty strings where Domibus gives no value."""
+
+    messageID: str
+    messageEntityID: str
+
+
+def normalize_submit_response(response: object) -> SubmitResult:
+    """Turn a WS (zeep) or REST (``MessageDetails`` JSON) submit answer into :class:`SubmitResult`. Never raises."""
+    if isinstance(response, str):
+        return SubmitResult(messageID=response, messageEntityID="")
+
+    def field(name: str) -> str:
+        value = response.get(name) if isinstance(response, dict) else getattr(response, name, None)
+        if isinstance(value, (list, tuple)):
+            value = value[0] if value else None
+        return "" if value is None else str(value)
+
+    if isinstance(response, dict) and "metadata" in response:
+        info = (response.get("metadata") or {}).get("message_info") or {}
+        return SubmitResult(messageID=str(info.get("message_id") or ""), messageEntityID=field("id"))
+    return SubmitResult(messageID=field("messageID"), messageEntityID=field("messageEntityID"))
+
+
 def _open_io(content: bytes | str | None, encoding_b64: bool = False) -> BytesIO:
     """Повертає `BytesIO` для payload; за потреби кодує вміст у base64."""
     _logger.debug("Opening payload content of type %s", type(content).__name__)
@@ -380,7 +404,7 @@ class AS4Send(AS4Client):
         transport.add_files(files=files)
         return transport
 
-    def send_message(self, payloads: Sequence[Payload], header: Header | None = None) -> Any:
+    def send_message(self, payloads: Sequence[Payload], header: Header | None = None) -> SubmitResult:
         """
         Send one AS4 message with the given payloads.
 
@@ -390,8 +414,8 @@ class AS4Send(AS4Client):
 
         :param payloads: Payloads of this message only.
         :param header: Header for this message; defaults to the one given to the constructor.
-        :return: The ``submitMessage`` response (``plugin="WS"``) or the ``MessageDetails``
-            JSON of ``POST /messages`` (``plugin="REST"``).
+        :return: :class:`SubmitResult` with ``messageID`` and ``messageEntityID`` (empty
+            string when Domibus gives none), the same for ``plugin="WS"`` and ``plugin="REST"``.
         :raises RuntimeError: If no header is given here or in the constructor.
         """
         base_header = header if header is not None else self.header
@@ -439,9 +463,9 @@ class AS4Send(AS4Client):
             _logger.exception("Error sending message")
             raise
         _logger.info("Message sent successfully: %s", response)
-        return response
+        return normalize_submit_response(response)
 
-    def _send_rest(self, payloads: Sequence[Payload], header: Header) -> dict[str, Any]:
+    def _send_rest(self, payloads: Sequence[Payload], header: Header) -> SubmitResult:
         """Send one message through the Domibus REST Plugin (``POST /messages``)."""
         if self._rest is None:  # pragma: no cover - guarded by send_message
             raise RuntimeError("REST plugin is not configured")
@@ -456,7 +480,7 @@ class AS4Send(AS4Client):
             _logger.exception("Error sending message through REST plugin")
             raise
         _logger.info("Message submitted via REST plugin: %s", response.get("metadata", {}).get("message_info"))
-        return response
+        return normalize_submit_response(response)
 
 
 def _raw_payloads(body: Any) -> list[dict[str, Any]]:
