@@ -417,6 +417,8 @@ class AS4Send(AS4Client):
         :return: :class:`SubmitResult` with ``messageID`` and ``messageEntityID`` (empty
             string when Domibus gives none), the same for ``plugin="WS"`` and ``plugin="REST"``.
         :raises RuntimeError: If no header is given here or in the constructor.
+        :raises pyAS4.rest.MessageNotSubmittedError: ``plugin="REST"`` only: Domibus stored the
+            message but did not submit it. Do not resend blindly, the message already exists.
         """
         base_header = header if header is not None else self.header
         if base_header is None:
@@ -476,11 +478,12 @@ class AS4Send(AS4Client):
         metadata = rest.build_submit_request(header, attachments)
         try:
             response = self._rest.submit(metadata)
-        except RequestException:
+        except (RequestException, rest.MessageNotSubmittedError):
             _logger.exception("Error sending message through REST plugin")
             raise
-        _logger.info("Message submitted via REST plugin: %s", response.get("metadata", {}).get("message_info"))
-        return normalize_submit_response(response)
+        result = normalize_submit_response(response)
+        _logger.info("Message submitted via REST plugin: %s", result)
+        return result
 
 
 def _raw_payloads(body: Any) -> list[dict[str, Any]]:
@@ -707,45 +710,62 @@ class AS4Receive(AS4Client):
         :raises Exception: Transport errors (including timeouts).
         """
         if self._rest is not None:
-            return self._rest_to_message(message_id, self._rest.download(message_id))
+            return self._rest_to_message(message_id, self._rest.download(message_id))[0]
         retrieved = self._get_client().service.retrieveMessage(messageID=message_id)
         return self._parse(message_id, retrieved)
 
-    def _rest_to_message(self, message_id: str, details: dict[str, Any]) -> MessageData:
+    def _rest_to_message(self, message_id: str, details: dict[str, Any]) -> tuple[MessageData, bool]:
         """Convert a REST ``MessageDetails`` answer into :class:`MessageData`. Never raises.
 
         Attachments that are not embedded in the answer are fetched one by one. A problem
-        is reported in ``error``; the raw answer is kept in ``raw``.
+        is reported in ``error``; ``payload`` keeps the attachments that could be read and
+        ``raw`` the untouched answer. After a transport error no more attachments are fetched.
+
+        :return: The message, and whether Domibus is still reachable.
         """
         header: dict[str, Any] = {}
         payload: list[dict[str, Any]] = []
-        error: str | None = None
+        errors: list[str] = []
+        reachable = True
         try:
             header = rest.message_header(details)
-            for attachment_obj in rest.attachments_of(details):
+            attachments = rest.attachments_of(details)
+        except Exception as exc:
+            errors.append(_describe(exc))
+            attachments = []
+            _logger.exception("Message %s: cannot parse REST answer", message_id)
+
+        for attachment_obj in attachments:
+            content_id = attachment_obj.get("content_id")
+            try:
                 data = rest.attachment_data(attachment_obj)
                 if data is None:
                     if self._rest is None or attachment_obj.get("id") is None:
-                        raise ValueError(f"attachment {attachment_obj.get('content_id')} has no content")
+                        raise ValueError("attachment has no content")
+                    if not reachable:
+                        raise ValueError("not fetched after a transport error")
                     data = self._rest.get_attachment(message_id, attachment_obj["id"])
-                payload.append(
-                    {
-                        "href": attachment_obj.get("content_id"),
-                        "MimeType": attachment_obj.get("content_type"),
-                        "name": attachment_obj.get("name"),
-                        "content": _decode_content(data),
-                    }
-                )
-        except Exception as exc:
-            error = f"Cannot parse REST message: {_describe(exc)}"
-            payload = []
-            _logger.exception("Message %s: cannot parse REST answer", message_id)
+            except Exception as exc:
+                errors.append(f"attachment {content_id}: {_describe(exc)}")
+                _logger.error("Message %s: cannot read attachment %s", message_id, content_id, exc_info=exc)
+                if isinstance(exc, _REST_TRANSPORT_ERRORS):
+                    reachable = False
+                continue
+            payload.append(
+                {
+                    "href": content_id,
+                    "MimeType": attachment_obj.get("content_type"),
+                    "name": attachment_obj.get("name"),
+                    "content": _decode_content(data),
+                }
+            )
 
+        error = f"Cannot parse REST message: {'; '.join(errors)}" if errors else None
         message = MessageData(messageId=message_id, header=header, payload=payload, error=error)
         if error is not None:
             message["raw"] = details
             _logger.error("Message %s was retrieved but not parsed; yielding it with error: %s", message_id, error)
-        return message
+        return message, reachable
 
     def _receive_rest(self) -> Generator[MessageData, None, None]:
         """REST variant of :meth:`receive_message`: list received messages, then download each."""
@@ -767,7 +787,11 @@ class AS4Receive(AS4Client):
 
             if self._retrieve_failures.pop(message_id, None):
                 _logger.info("download of %s succeeded after earlier failures", message_id)
-            yield self._rest_to_message(message_id, details)
+            message, reachable = self._rest_to_message(message_id, details)
+            yield message
+            if not reachable:
+                _logger.warning("Stopping this batch after a transport error; the rest is retried next poll")
+                return
 
     def _record_failure(self, message_id: str, exc: BaseException) -> None:
         count = self._retrieve_failures.get(message_id, 0) + 1

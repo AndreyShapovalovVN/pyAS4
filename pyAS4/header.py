@@ -194,6 +194,22 @@ class Header:
             attributes["type"] = property_type
         etree.SubElement(self._message_properties, _nsmap("eb3", "Property"), attrib=attributes).text = value
 
+    @property
+    def additional_properties(self) -> list[dict[str, str]]:
+        """Properties added with :meth:`add_message_property`, in order.
+
+        Each item has ``name`` and ``value``, plus ``type`` when it was given.
+        ``originalSender`` and ``finalRecipient`` set by the constructor are not included.
+        """
+        result: list[dict[str, str]] = []
+        # The first two children are originalSender and finalRecipient, see __toxml.
+        for element in self._message_properties[2:]:
+            item = {"name": element.get("name"), "value": element.text or ""}
+            if element.get("type") is not None:
+                item["type"] = element.get("type")
+            result.append(item)
+        return result
+
     def payload_append(self, payloads: list[dict[str, str]]) -> None:
         """
         Appends payload information to the internal XML structure.

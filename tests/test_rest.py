@@ -1,17 +1,18 @@
 import base64
 import json
 import warnings
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from requests import Response, Session
 from requests.exceptions import ConnectionError as RequestsConnectionError
-from requests.exceptions import HTTPError
+from requests.exceptions import HTTPError, ReadTimeout
 from zeep.wsdl import Document
 
 from pyAS4.AS4Client import AS4Receive, AS4Send
-from pyAS4.header import Header
-from pyAS4.rest import build_submit_request
+from pyAS4.header import Header, _proporty
+from pyAS4.rest import MessageNotSubmittedError, build_submit_request
 
 BASE_URL = "https://domibus.example.eu/domibus/api/rest-plugin/v1"
 
@@ -103,6 +104,20 @@ class TestBuildSubmitRequest:
         content = metadata["payload_info"]["attachments"][0]["content"]
         assert base64.b64decode(content).decode("utf-8") == "привіт"
 
+    def test_additional_message_properties_are_sent(self):
+        header = _header()
+        header.add_message_property("requestId", "r-1")
+        header.add_message_property("trackingId", "t-1", property_type="urn:t")
+
+        metadata = build_submit_request(header.copy(), [("cid:a", "text/plain", b"x")])
+
+        properties = metadata["message_properties"]["property"]
+        assert [p["name"] for p in properties[:2]] == ["originalSender", "finalRecipient"]
+        assert properties[2:] == [
+            {"name": "requestId", "value": "r-1"},
+            {"name": "trackingId", "value": "t-1", "type": "urn:t"},
+        ]
+
     def test_requires_at_least_one_payload(self):
         with pytest.raises(ValueError):
             build_submit_request(_header(), [])
@@ -168,6 +183,18 @@ class TestRestSend:
     def test_without_header_raises(self, session):
         with pytest.raises(RuntimeError):
             _sender(session).send_message([{"content": b"x", "content_type": "text/plain"}])
+
+    @pytest.mark.parametrize("body, expected", [(_details(7, []), 7), (None, None)])
+    def test_created_but_not_submitted_raises(self, session, body, expected):
+        session.post.return_value = _response(202, body)
+        with pytest.raises(MessageNotSubmittedError) as caught:
+            _sender(session).send_message([{"content": b"x", "content_type": "text/plain"}], header=_header())
+        assert caught.value.details.get("id") == expected
+
+    def test_null_metadata_after_submit_does_not_raise(self, session):
+        session.post.return_value = _response(201, {"id": 7, "metadata": None})
+        result = _sender(session).send_message([{"content": b"x", "content_type": "text/plain"}], header=_header())
+        assert result == {"messageID": "", "messageEntityID": "7"}
 
     def test_http_error_propagates(self, session):
         session.post.return_value = _response(422, {"title": "PMode mismatch"})
@@ -263,3 +290,74 @@ class TestRestReceive:
 
         assert message["error"] is not None
         assert message["raw"]["metadata"]["payload_info"]["attachments"][0]["id"] == 1
+
+    def test_message_properties_have_the_same_shape_as_ws(self, session):
+        details = _details(1, [])
+        source = details["metadata"]["message_properties"]["property"]
+        source.append({"name": "trackingId", "value": "t-1", "type": None})
+        ws = _proporty(
+            SimpleNamespace(
+                MessageProperties=SimpleNamespace(
+                    Property=[SimpleNamespace(name=p["name"], _value_1=p["value"], type=p["type"]) for p in source]
+                )
+            )
+        )
+        session.get.return_value = _response(200, [{"id": 1}])
+        session.post.return_value = _response(201, details)
+
+        message = next(_receiver(session).receive_message())
+
+        assert message["header"]["MessageProperties"] == ws
+
+    @pytest.mark.parametrize(
+        "link",
+        ["http://domibus.example.eu/domibus/api/rest-plugin/v1/messages?cursor=11", "https://evil.example/p?cursor=11"],
+    )
+    def test_next_link_stays_on_base_origin(self, session, link):
+        session.get.side_effect = [_response(200, [], links=f'<{link}>; rel="next"'), _response(200, [])]
+
+        assert list(_receiver(session).receive_message()) == []
+
+        url = session.get.call_args.args[0]
+        assert url.startswith("https://domibus.example.eu/")
+        assert url.endswith("?cursor=11")
+
+    def test_repeated_next_link_does_not_loop(self, session):
+        session.get.return_value = _response(200, [], links=f'<{BASE_URL}/messages?cursor=1>; rel="next"')
+
+        assert list(_receiver(session).receive_message()) == []
+        assert session.get.call_count == 2
+
+    def test_attachment_timeout_keeps_other_parts_and_stops_batch(self, session):
+        embedded = base64.b64encode(b"ok").decode()
+        attachments = [
+            {"id": 1, "content_id": "cid:big1"},
+            {"id": 2, "content_id": "cid:big2"},
+            {"id": 3, "content_id": "cid:ok", "content": embedded},
+        ]
+        session.get.side_effect = [_response(200, [{"id": 5}, {"id": 6}]), ReadTimeout("slow")]
+        session.post.return_value = _response(201, _details(5, attachments))
+
+        messages = list(_receiver(session).receive_message())
+
+        assert [m["messageId"] for m in messages] == ["5"]
+        error = messages[0]["error"] or ""
+        assert "cid:big1" in error and "cid:big2" in error
+        assert [p["href"] for p in messages[0]["payload"]] == ["cid:ok"]
+        assert messages[0]["raw"]["id"] == 5
+        assert session.post.call_count == 1
+        assert session.get.call_count == 2
+
+    def test_attachment_http_error_keeps_other_parts_and_continues(self, session):
+        big = _response(200)
+        big._content = b"big"
+        session.get.side_effect = [_response(200, [{"id": 5}, {"id": 6}]), _response(500), big]
+        attachments = [{"id": 1, "content_id": "cid:bad"}, {"id": 2, "content_id": "cid:good"}]
+        session.post.side_effect = [_response(201, _details(5, attachments)), _response(201, _details(6, []))]
+
+        messages = list(_receiver(session).receive_message())
+
+        assert [m["messageId"] for m in messages] == ["5", "6"]
+        assert "cid:bad" in (messages[0]["error"] or "")
+        assert [p["content"] for p in messages[0]["payload"]] == ["big"]
+        assert messages[1]["error"] is None

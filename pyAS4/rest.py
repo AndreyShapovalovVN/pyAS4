@@ -17,7 +17,7 @@ import base64
 import logging
 from collections.abc import Sequence
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from requests import Response, Session
 from requests.auth import HTTPBasicAuth
@@ -32,6 +32,19 @@ DEFAULT_MPC = "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/def
 RECEIVED_STATUSES = ("RECEIVED", "RECEIVED_WITH_WARNINGS")
 
 _JSON_HEADERS = {"Accept": "application/json", "Content-Type": "application/json"}
+
+
+class MessageNotSubmittedError(RuntimeError):
+    """Domibus stored the message but did not submit it (HTTP 202 on ``POST /messages``).
+
+    The message already exists in Domibus, so sending it again creates a second one.
+    ``details`` is the answer of Domibus (``{}`` if it had no JSON object), with the ``id``
+    of the stored message.
+    """
+
+    def __init__(self, details: dict[str, Any]):
+        self.details = details
+        super().__init__(f"Domibus created message id={details.get('id')} but did not submit it (HTTP 202)")
 
 
 class RestPluginClient:
@@ -58,11 +71,24 @@ class RestPluginClient:
     def _url(self, path: str) -> str:
         return f"{self.base_url}{path}"
 
+    def _on_base_origin(self, url: str | None) -> str | None:
+        """Move ``url`` to the scheme and host of ``base_url``.
+
+        Domibus behind a reverse proxy may build links with its internal host or ``http``.
+        """
+        if url is None:
+            return None
+        base, link = urlsplit(self.base_url), urlsplit(url)
+        if (link.scheme, link.netloc) != (base.scheme, base.netloc):
+            _logger.debug("Next link points to %s://%s, using the base URL origin", link.scheme, link.netloc)
+        return urlunsplit((base.scheme, base.netloc, link.path, link.query, ""))
+
     def submit(self, metadata: dict[str, Any], auto_send: bool = True) -> dict[str, Any]:
         """Create a message with its embedded attachments and submit it (``POST /messages``).
 
         :return: The ``MessageDetails`` JSON returned by Domibus.
         :raises requests.HTTPError: On a 4xx/5xx answer (e.g. 422 if the Processing Mode does not match).
+        :raises MessageNotSubmittedError: On HTTP 202 with ``auto_send``: created but not submitted.
         """
         response = self.session.post(
             self._url("/messages"),
@@ -72,17 +98,23 @@ class RestPluginClient:
             timeout=self.timeout,
         )
         response.raise_for_status()
-        if response.status_code == 202:
-            _logger.warning("Message was created but not submitted by Domibus (HTTP 202)")
+        if response.status_code == 202 and auto_send:
+            try:
+                details = response.json()
+            except ValueError:
+                details = None
+            raise MessageNotSubmittedError(details if isinstance(details, dict) else {})
         result: dict[str, Any] = response.json()
         return result
 
     def list_received_ids(self, final_recipient: str) -> list[str]:
         """Return the resource IDs of received, not yet downloaded messages for ``final_recipient``.
 
-        Follows the ``next`` links of the paginated answer.
+        Follows the ``next`` links of the paginated answer, always on the origin of
+        ``base_url``: the credentials are never sent to another host or scheme.
         """
         ids: list[str] = []
+        visited: set[str] = set()
         url: str | None = self._url("/messages")
         params: dict[str, str] | None = {
             "msh_role": "RECEIVING",
@@ -91,11 +123,15 @@ class RestPluginClient:
         }
         headers = {**_JSON_HEADERS, "Prefer": "return=minimal"}
         while url is not None:
+            if url in visited:
+                _logger.warning("Pagination of GET /messages repeats a page; stopping")
+                break
+            visited.add(url)
             response = self.session.get(url, params=params, headers=headers, auth=self._auth, timeout=self.timeout)
             response.raise_for_status()
             for item in response.json() or []:
                 ids.append(str(item["id"]))
-            url = _next_link(response)
+            url = self._on_base_origin(_next_link(response))
             params = None
         _logger.debug("Received %d REST messages for %s", len(ids), final_recipient)
         return ids
@@ -146,7 +182,8 @@ def build_submit_request(header: Header, attachments: Sequence[tuple[str, str, b
 
     Mapping (same meaning as in the SOAP ``UserMessage``): party ``c2`` is the sender
     (``From``), ``c3`` the receiver (``To``), ``c1`` the ``originalSender`` and ``c4``
-    the ``finalRecipient`` property.
+    the ``finalRecipient`` property. Properties added with
+    :meth:`Header.add_message_property` follow these two.
 
     :param attachments: ``(content_id, content_type, content)`` tuples. ``content_id`` must
         already be in the ``cid:...`` form; ``content`` is sent base64-encoded.
@@ -176,6 +213,7 @@ def build_submit_request(header: Header, attachments: Sequence[tuple[str, str, b
             "property": [
                 {"name": "originalSender", "value": header.c1_party_id, "type": header.c1_party_id_type},
                 {"name": "finalRecipient", "value": header.c4_party_id, "type": header.c4_party_id_type},
+                *header.additional_properties,
             ]
         },
         "payload_info": {
@@ -214,9 +252,7 @@ def message_header(details: dict[str, Any]) -> dict[str, Any]:
             "action": collaboration.get("action"),
             "conversationId": collaboration.get("conversation_id"),
         },
-        "MessageProperties": [
-            {"name": prop.get("name"), "value": prop.get("value"), "type": prop.get("type")} for prop in properties
-        ],
+        "MessageProperties": [_message_property(prop) for prop in properties],
         "PayloadInfo": [
             {
                 "href": attachment.get("content_id"),
@@ -226,6 +262,15 @@ def message_header(details: dict[str, Any]) -> dict[str, Any]:
             for attachment in attachments_of(details)
         ],
     }
+
+
+def _message_property(prop: dict[str, Any]) -> dict[str, Any]:
+    """One property as ``{name: value}``; ``type`` only for the two party properties, as in SOAP."""
+    name = str(prop.get("name"))
+    result = {name: prop.get("value")}
+    if name in ("originalSender", "finalRecipient"):
+        result["type"] = prop.get("type")
+    return result
 
 
 def attachments_of(details: dict[str, Any]) -> list[dict[str, Any]]:
